@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "7.8.0"
+VERSION = "7.9.0"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -50,6 +50,18 @@ if MAX_MONITOR_ZONE_DISTANCE_ATR <= MAX_PLAN_DISTANCE_ATR:
     raise ValueError("MAX_MONITOR_ZONE_DISTANCE_ATR must exceed MAX_PLAN_DISTANCE_ATR")
 if not 0 <= MIN_STRONG_ENTRY_STRENGTH <= 100 or not 0 <= MIN_ROCKET_ENTRY_STRENGTH <= 100:
     raise ValueError("entry strength thresholds must be between 0 and 100")
+
+# v7.9 settings (all overridable by env)
+STOP_BUFFER_ATR = float(os.getenv("STOP_BUFFER_ATR", "0.5"))          # stop buffer, in ATR of the ZONE's own timeframe
+NEAR_SOURCE_ATR = float(os.getenv("NEAR_SOURCE_ATR", "2.0"))          # "near" = within N ATR of the zone's own timeframe
+MAX_RELIABLE_RR = float(os.getenv("MAX_RELIABLE_RR", "10"))           # RR above this is flagged as unreliable
+QUIET_ATR_RATIO = float(os.getenv("QUIET_ATR_RATIO", "0.08"))         # ATR15m / ATR4h below this = dead market
+ROCKET_MIN_ALIGNED_TFS = int(os.getenv("ROCKET_MIN_ALIGNED_TFS", "4"))
+NEWS_WINDOW_MINUTES = int(os.getenv("NEWS_WINDOW_MINUTES", "30"))
+SESSION_START_UTC = float(os.getenv("SESSION_START_UTC", "7"))        # London open
+SESSION_END_UTC = float(os.getenv("SESSION_END_UTC", "21"))           # New York close
+MAX_NEAR_PER_SIDE = int(os.getenv("MAX_NEAR_PER_SIDE", "3"))
+ROUND_NUMBER_STEP = float(os.getenv("ROUND_NUMBER_STEP", "50"))
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("gold_analysis_engine")
@@ -961,7 +973,8 @@ def make_trade_plan(zone: Optional[dict], side: str, current: float,
     if directional_bias == opposite_bias and not evidence["reversal_confirmed"]:
         return None
 
-    stop = low - volatility * 0.18 if side == "BUY" else high + volatility * 0.18
+    stop_buffer = source_atr * STOP_BUFFER_ATR
+    stop = low - stop_buffer if side == "BUY" else high + stop_buffer
     risk = abs(entry - stop)
     if risk <= 0:
         return None
@@ -1379,7 +1392,9 @@ def build_research_candidate(zone: dict, side: str, current: float,
         return {}
     evidence = confirmation_evidence(primary_candles, zone, side, volatility,
                                       liquidity, directional_bias)
-    stop = low - volatility * 0.18 if side == "BUY" else high + volatility * 0.18
+    source_atr = float(zone.get("source_atr") or volatility)
+    stop_buffer = source_atr * STOP_BUFFER_ATR
+    stop = low - stop_buffer if side == "BUY" else high + stop_buffer
     risk = abs(entry - stop)
     targets, target_source = select_targets(side, entry, risk, liquidity,
                                             opposing_zones, volatility)
@@ -1399,6 +1414,8 @@ def build_research_candidate(zone: dict, side: str, current: float,
     aligned_tfs = 0
     contradictory_tfs = 0
     assessed_tfs = 0
+    aligned_names, opposed_names, contradictory_names = [], [], []
+    opposite_direction = "BEARISH" if side == "BUY" else "BULLISH"
     for tf in TIMEFRAMES:
         item = tf_analysis.get(tf)
         if not item:
@@ -1410,8 +1427,12 @@ def build_research_candidate(zone: dict, side: str, current: float,
         assessed_tfs += 1
         if direction == expected_direction and not contradiction:
             aligned_tfs += 1
+            aligned_names.append(tf)
+        elif direction == opposite_direction:
+            opposed_names.append(tf)
         if contradiction:
             contradictory_tfs += 1
+            contradictory_names.append(tf)
         tf_rows[tf] = {
             "available": True,
             "direction": direction,
@@ -1497,10 +1518,18 @@ def build_research_candidate(zone: dict, side: str, current: float,
         "distance_from_current": round(abs(current-entry), 5),
         "distance_atr": round(abs(current-entry)/volatility, 2),
         "stop_loss_reference": round(stop, 5),
-        "targets": [{"name": f"TP{i+1}", "price": round(float(price), 5)}
+        "targets": [{"name": f"TP{i+1}", "price": round(float(price), 5),
+                     "points": round(abs(float(price) - entry), 2),
+                     "rr": round(abs(float(price) - entry) / risk, 2) if risk else None}
                     for i, price in enumerate(targets)],
         "target_method": target_source,
         "first_target_rr": round(abs(targets[0]-entry)/risk, 2) if risk else None,
+        "source_atr": round(source_atr, 5),
+        "distance_source_atr": round(abs(current-entry)/source_atr, 2) if source_atr > 0 else None,
+        "risk_points": round(risk, 5),
+        "rr_reliable": bool(risk > 0 and 1.35 <= abs(targets[0]-entry)/risk <= MAX_RELIABLE_RR
+                            and target_source != "MODELLED_R_MULTIPLE_NOT_OBSERVED_LIQUIDITY"),
+        "stop_basis": f"zone edge + {STOP_BUFFER_ATR} x ATR of the zone's own timeframe",
         "zone_score": zone.get("score"),
         "research_quality_score": quality_score,
         "setup_strength_score": setup_strength,
@@ -1515,7 +1544,10 @@ def build_research_candidate(zone: dict, side: str, current: float,
             "aligned_timeframes": aligned_tfs,
             "assessed_timeframes": assessed_tfs,
             "alignment_ratio": tf_alignment_ratio,
-            "contradictory_timeframes": contradictory_tfs
+            "contradictory_timeframes": contradictory_tfs,
+            "aligned_names": aligned_names,
+            "opposed_names": opposed_names,
+            "contradictory_names": contradictory_names
         },
         "confirmation": evidence,
         "conditions_met": met_conditions,
@@ -1576,7 +1608,8 @@ def build_candidate_map(current: float, volatility: float,
                         liquidity: dict, primary_candles: List[dict],
                         directional_bias: str,
                         timeframe_analysis: Optional[dict] = None,
-                        data_blocked: bool = False) -> dict:
+                        data_blocked: bool = False,
+                        conditions: Optional[dict] = None) -> dict:
     buy_source = list(buy_zones)
     sell_source = list(sell_zones)
     # Keep the output useful when no formal demand/supply zone was extracted:
@@ -1595,7 +1628,14 @@ def build_candidate_map(current: float, volatility: float,
             for z in sell_source]
     buy = [x for x in buy if x]
     sell = [x for x in sell if x]
+    for item in buy + sell:
+        item["tier"] = classify_candidate_tier(item, conditions, data_blocked)
+        item["is_rocket_candidate"] = item["tier"] == "ROCKET"
+        item["is_strong_entry_candidate"] = item["tier"] in ("ROCKET", "STRONG")
+        item["discovery_status"] = {"ROCKET": "ROCKET_CANDIDATE", "STRONG": "NEAR_STRONG_CANDIDATE"}.get(
+            item["tier"], "FAR_CONTEXT_CANDIDATE")
     rank = lambda x: (
+        {"ROCKET": 3, "STRONG": 2}.get(x.get("tier"), 1),
         x.get("setup_strength_score", 0),
         x.get("zone_score", 0),
         x.get("timeframe_alignment", {}).get("alignment_ratio", 0),
@@ -1624,7 +1664,7 @@ def build_candidate_map(current: float, volatility: float,
         "selection_policy": "All detected candidates are retained, including distant levels; ranked primarily by setup strength, then zone quality, timeframe alignment, confirmation and proximity. Confirmation does not delete or demote an otherwise strong distant setup. This ranking is not a win probability.",
         "watchlist_policy": "Discovery is independent from execution eligibility. Missing conditions and distance/geometry blockers are reported on each candidate; they do not delete the candidate.",
         "strength_policy": "setup_strength_score measures technical setup characteristics without treating confirmation as a prerequisite; it is not a win probability.",
-        "rocket_policy": "Rocket classification requires a high setup-strength score plus multi-timeframe confluence, high zone quality, liquidity sweep, displacement and fresh BOS/CHoCH confirmation.",
+        "rocket_policy": "ROCKET = confirmed REVERSAL (touch + rejection + displacement + liquidity sweep + fresh CHoCH) on a zone from 4h or higher, near price (within NEAR_SOURCE_ATR of the zone's own timeframe ATR), enough aligned timeframes, reliable RR, and tradable market conditions (open, active session, not quiet, no news window). STRONG = near + zone score >= 65 but confirmation incomplete. FAR = everything else (context only).",
         "no_candidate_reason": {
             "buy": "لم تُستخرج منطقة طلب أو قاع محوري مؤكد أسفل السعر من بيانات 15 دقيقة." if not buy else None,
             "sell": "لم تُستخرج منطقة عرض أو قمة محورية مؤكدة أعلى السعر من بيانات 15 دقيقة." if not sell else None
@@ -1649,7 +1689,9 @@ def _plan_rank(plan: dict) -> tuple:
 
 
 def analyze_market(frames: Dict[str, List[dict]], quality: dict,
-                   live_quote: Optional[dict] = None) -> dict:
+                   live_quote: Optional[dict] = None,
+                   now: Optional[datetime] = None,
+                   news_events: Optional[List[dict]] = None) -> dict:
     primary = frames["15min"]
     quote_valid = bool(live_quote and live_quote.get("valid"))
     current = live_quote["price"] if quote_valid else primary[-1]["close"]
@@ -1690,6 +1732,7 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
             all_zones[side].extend(build_zones(candles, current, side, tf))
 
     current_vol = atr(primary)
+    conditions = build_market_conditions(frames, current_vol, now, news_events, quote_valid)
     available_weights = {tf: weights[tf] for tf in per_tf}
     total_weight = sum(available_weights.values())
     winning_bias = max(weighted_votes, key=weighted_votes.get)
@@ -1781,7 +1824,7 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
 
     discovery_map = build_candidate_map(
         current, current_vol, buy_watch_zones, sell_watch_zones,
-        liquidity, primary, bias, per_tf, quality["analysis_blocked"])
+        liquidity, primary, bias, per_tf, quality["analysis_blocked"], conditions)
     strong_discoveries = (discovery_map["buy"]["strong_candidates"] +
                           discovery_map["sell"]["strong_candidates"])
     path = build_price_path(current, current_vol, per_tf["15min"]["structure"],
@@ -1874,6 +1917,10 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
     result["screening_summary"]["rejected_width_zone_count"] = rejected_width_zones
     result["market_scenarios"] = build_market_scenarios(
         current, path, result["scenario_ladder"], per_tf, liquidity, result["data_integrity"])
+    result["market_conditions"] = conditions
+    result["scenario_lead"] = build_scenario_lead(result["market"], path, per_tf, liquidity, conditions)
+    result["hidden_points"] = build_hidden_points(frames, per_tf, liquidity, current)
+    result["entry_tiers"] = build_entry_tiers(result["research_candidate_map"])
     return result
 
 
@@ -1908,7 +1955,7 @@ def format_plan(name: str, plan: Optional[dict]) -> List[str]:
     return lines
 
 
-def build_telegram_report(result: dict) -> str:
+def build_telegram_report_legacy(result: dict) -> str:
     market = result["market"]
     quality = result["data_validation"]
     path = result["price_path"]
@@ -2130,6 +2177,367 @@ def build_telegram_report(result: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# v7.9: market conditions, entry tiers, lead scenario, hidden points,
+# and a compact single-list Telegram report
+# ---------------------------------------------------------------------------
+
+HTF_ZONE_TIMEFRAMES = {"4h", "1day", "1week", "1month"}
+TF_AR = {"15min": "15د", "1h": "1س", "4h": "4س", "1day": "يومي",
+         "1week": "أسبوعي", "1month": "شهري"}
+
+
+def tf_names_ar(items) -> str:
+    return "، ".join(TF_AR.get(x, x) for x in items) if items else "—"
+
+
+def _parse_news_item(item: Any) -> Optional[dict]:
+    title, raw = None, item
+    if isinstance(item, dict):
+        raw = item.get("time") or item.get("datetime") or item.get("timestamp")
+        title = item.get("title") or item.get("event")
+    try:
+        dt = parse_time(raw, "UTC")
+    except Exception:
+        return None
+    return {"time": dt, "title": str(title) if title else "حدث اقتصادي"}
+
+
+def extract_news_events(payload: Any) -> List[dict]:
+    """News calendar is optional. Feed it from n8n as payload['news_events'] or
+    via env NEWS_EVENTS_UTC (comma-separated ISO datetimes)."""
+    items: List[Any] = []
+    env_raw = os.getenv("NEWS_EVENTS_UTC", "").strip()
+    if env_raw:
+        items.extend(x.strip() for x in env_raw.split(",") if x.strip())
+    candidate = payload
+    if isinstance(candidate, list) and candidate and isinstance(candidate[0], dict):
+        candidate = candidate[0].get("json", candidate[0])
+    if isinstance(candidate, dict) and isinstance(candidate.get("news_events"), list):
+        items.extend(candidate["news_events"])
+    out = []
+    for item in items:
+        parsed = _parse_news_item(item)
+        if parsed:
+            out.append(parsed)
+    return out
+
+
+def build_market_conditions(frames: Dict[str, List[dict]], current_vol: float,
+                            now: Optional[datetime] = None,
+                            news_events: Optional[List[dict]] = None,
+                            price_is_live: bool = False) -> dict:
+    now = now or datetime.now(timezone.utc)
+    atr_4h = atr(frames["4h"]) if len(frames.get("4h", [])) >= 15 else 0.0
+    ratio = (current_vol / atr_4h) if atr_4h > 0 else None
+    quiet = ratio is not None and ratio < QUIET_ATR_RATIO
+    weekday, hour = now.weekday(), now.hour + now.minute / 60.0
+    closed = weekday == 5 or (weekday == 4 and hour >= 21) or (weekday == 6 and hour < 22)
+    in_session = (not closed) and weekday < 5 and SESSION_START_UTC <= hour < SESSION_END_UTC
+    news_active, news_upcoming = [], []
+    for ev in news_events or []:
+        minutes = (ev["time"] - now).total_seconds() / 60.0
+        if -NEWS_WINDOW_MINUTES <= minutes <= NEWS_WINDOW_MINUTES:
+            news_active.append(ev["title"])
+        elif NEWS_WINDOW_MINUTES < minutes <= 240:
+            news_upcoming.append(f"{ev['title']} (بعد {int(minutes)} دقيقة)")
+    warnings = []
+    if closed:
+        warnings.append("⛔ السوق مقفول (عطلة الأسبوع) — التحليل على آخر بيانات قبل الإغلاق.")
+    elif not in_session:
+        warnings.append("🕒 خارج جلستي لندن ونيويورك — الحركة أضعف والنقط أقل موثوقية.")
+    if quiet:
+        warnings.append(f"😴 السوق هادي جدًا (ATR 15د = {ratio:.1%} من ATR 4س) — المناطق الضيقة دلوقتي ضوضاء.")
+    if news_active:
+        warnings.append("📰 خبر شغال دلوقتي: " + "، ".join(news_active) + " — مفيش دخول وقت الخبر.")
+    if news_upcoming:
+        warnings.append("📰 خبر قريب: " + "، ".join(news_upcoming))
+    if not price_is_live:
+        warnings.append("ℹ️ السعر آخر إغلاق 15 دقيقة، مش سعر لحظي.")
+    return {
+        "as_of_utc": now.isoformat(),
+        "market_closed": closed, "in_active_session": in_session,
+        "market_quiet": quiet,
+        "atr_15m_to_4h_ratio": round(ratio, 4) if ratio is not None else None,
+        "quiet_threshold": QUIET_ATR_RATIO,
+        "news_active": news_active, "news_upcoming": news_upcoming,
+        "tradable": bool(not closed and in_session and not quiet and not news_active),
+        "warnings": warnings
+    }
+
+
+def classify_candidate_tier(c: dict, conditions: Optional[dict], data_blocked: bool) -> str:
+    conf = c.get("confirmation", {})
+    checks = conf.get("checks", {})
+    align = c.get("timeframe_alignment", {})
+    dist = c.get("distance_source_atr")
+    near = dist is not None and dist <= NEAR_SOURCE_ATR
+    htf_zone = bool(set(c.get("zone_timeframes", [])) & HTF_ZONE_TIMEFRAMES)
+    zone_score = float(c.get("zone_score") or 0)
+    tradable = bool((conditions or {}).get("tradable", True)) and not data_blocked
+    rocket = bool(
+        conf.get("reversal_confirmed") and htf_zone and near and
+        align.get("aligned_timeframes", 0) >= ROCKET_MIN_ALIGNED_TFS and
+        zone_score >= MIN_PLAN_ZONE_SCORE and c.get("rr_reliable") and
+        checks.get("zone_touched_recently") and checks.get("liquidity_sweep") and
+        checks.get("fresh_choch") and checks.get("directional_displacement") and
+        checks.get("rejection_candle") and tradable)
+    if rocket:
+        return "ROCKET"
+    if (near and zone_score >= 65 and
+            c.get("reference_basis") != "CONFIRMED_15MIN_SWING_REFERENCE_NOT_ORDER_BLOCK"):
+        return "STRONG"
+    return "FAR"
+
+
+def build_entry_tiers(candidate_map: dict) -> dict:
+    out = {"rocket": [], "near": {"buy": [], "sell": []}, "far_count": {"buy": 0, "sell": 0},
+           "far_top": {"buy": [], "sell": []}}
+    for key in ("buy", "sell"):
+        items = candidate_map.get(key, {}).get("ranked_candidates", [])
+        rockets = [x for x in items if x.get("tier") == "ROCKET"]
+        near = [x for x in items if x.get("tier") == "STRONG"]
+        far = [x for x in items if x.get("tier") == "FAR"]
+        near.sort(key=lambda x: (x.get("distance_source_atr", 999),
+                                 -x.get("setup_strength_score", 0)))
+        far.sort(key=lambda x: -x.get("setup_strength_score", 0))
+        out["rocket"].extend(rockets)
+        out["near"][key] = near[:MAX_NEAR_PER_SIDE]
+        out["far_count"][key] = len(far) + max(0, len(near) - MAX_NEAR_PER_SIDE)
+        out["far_top"][key] = (near[MAX_NEAR_PER_SIDE:] + far)[:2]
+    return out
+
+
+def build_scenario_lead(market: dict, path: dict, per_tf: Dict[str, dict],
+                        liquidity: dict, conditions: dict) -> dict:
+    bias = market.get("directional_bias")
+    align = float(market.get("timeframe_alignment_score") or 0)
+    wv = market.get("weighted_timeframe_votes", {})
+    conflicts = [tf for tf, item in per_tf.items()
+                 if item.get("structure_consistency", {}).get("contradiction")]
+    if bias not in ("BULLISH", "BEARISH"):
+        return {"lead": None, "confidence": "لا ترجيح",
+                "reason_ar": "الفريمات مش متفقة بما يكفي — مفيش اتجاه مرجّح.",
+                "conflicts": conflicts}
+    opposite = "BEARISH" if bias == "BULLISH" else "BULLISH"
+    key, opp_key = (("bullish_scenario", "bearish_scenario") if bias == "BULLISH"
+                    else ("bearish_scenario", "bullish_scenario"))
+    supporting = [tf for tf in TIMEFRAMES if tf != "15min" and per_tf.get(tf, {}).get("direction") == bias]
+    opposing = [tf for tf in TIMEFRAMES if tf != "15min" and per_tf.get(tf, {}).get("direction") == opposite]
+    confidence = "قوية" if align >= 0.70 else "متوسطة" if align >= 0.58 else "ضعيفة"
+    magnet = liquidity.get("nearest_above") if bias == "BULLISH" else liquidity.get("nearest_below")
+    word = "صاعد" if bias == "BULLISH" else "هابط"
+    reason = (f"التصويت الموزون: {wv.get('BULLISH', 0)} صاعد مقابل {wv.get('BEARISH', 0)} هابط "
+              f"(توافق {align}). مع الاتجاه: {tf_names_ar(supporting)} | ضده: {tf_names_ar(opposing)}.")
+    if conflicts:
+        reason += f" تعارض هيكلي في: {tf_names_ar(conflicts)}."
+    if not conditions.get("tradable", True):
+        reason += " (السوق مش في ظروف مناسبة دلوقتي — الترجيح ضعيف الاعتماد.)"
+    return {
+        "lead": bias, "lead_ar": word, "confidence": confidence,
+        "alignment_score": align, "reason_ar": reason,
+        "supporting_timeframes": supporting, "opposing_timeframes": opposing,
+        "conflicts": conflicts,
+        "next_magnet": magnet,
+        "path": path.get(key, {}).get("possible_path", []),
+        "trigger": path.get(key, {}).get("trigger"),
+        "invalidation": path.get(key, {}).get("invalidation"),
+        "alternative_trigger": path.get(opp_key, {}).get("trigger"),
+        "note": "ترجيح مبني على اتفاق الفريمات، مش احتمال نجاح ولا توقع مؤكد."
+    }
+
+
+def build_hidden_points(frames: Dict[str, List[dict]], per_tf: Dict[str, dict],
+                        liquidity: dict, current: float) -> dict:
+    key_levels = []
+    for tf, hi_name, lo_name in (("1day", "أعلى سعر أمس", "أقل سعر أمس"),
+                                 ("1week", "أعلى سعر الأسبوع الماضي", "أقل سعر الأسبوع الماضي")):
+        candles = frames.get(tf) or []
+        if candles:
+            last = candles[-1]
+            key_levels.append({"name": hi_name, "price": round(last["high"], 2),
+                               "side": "above" if last["high"] > current else "below"})
+            key_levels.append({"name": lo_name, "price": round(last["low"], 2),
+                               "side": "above" if last["low"] > current else "below"})
+    step = ROUND_NUMBER_STEP
+    base = math.floor(current / step) * step
+    for level in (base - step, base, base + step, base + 2 * step):
+        if level > 0 and abs(level - current) > 1e-9:
+            key_levels.append({"name": "رقم نفسي", "price": float(level),
+                               "side": "above" if level > current else "below"})
+    pools_above, pools_below = [], []
+    for pool in liquidity.get("higher_timeframe_pools", []):
+        tf = pool.get("timeframe")
+        tf_atr = float((per_tf.get(tf) or {}).get("atr") or 0)
+        price = pool.get("price")
+        if not tf_atr or price is None:
+            continue
+        dist_atr = abs(float(price) - current) / tf_atr
+        if dist_atr > 3.0:
+            continue
+        item = {"price": round(float(price), 2), "type": pool.get("type"), "timeframe": tf,
+                "touches": pool.get("touches", 0), "distance_tf_atr": round(dist_atr, 2),
+                "meaning_ar": ("قمم متساوية — سيولة (ستوبات) فوقها" if pool.get("type") == "EQUAL_HIGHS"
+                               else "قيعان متساوية — سيولة (ستوبات) تحتها")}
+        (pools_above if price > current else pools_below).append(item)
+    pools_above.sort(key=lambda x: x["distance_tf_atr"])
+    pools_below.sort(key=lambda x: x["distance_tf_atr"])
+    above = sorted([x for x in key_levels if x["side"] == "above"], key=lambda x: x["price"])
+    below = sorted([x for x in key_levels if x["side"] == "below"], key=lambda x: -x["price"])
+    return {
+        "key_levels_above": above[:4], "key_levels_below": below[:4],
+        "liquidity_pools_above": pools_above[:3], "liquidity_pools_below": pools_below[:3],
+        "note": "مستويات مستنتجة من الشموع (OHLC)، مش أوامر حقيقية ظاهرة في السوق."
+    }
+
+
+CHECK_AR = {
+    "zone_touched_recently": "لمس المنطقة", "rejection_candle": "شمعة رفض",
+    "directional_displacement": "إزاحة", "fresh_bos": "BOS",
+    "fresh_choch": "CHoCH", "liquidity_sweep": "سحب سيولة",
+    "higher_timeframe_alignment": "توافق الاتجاه الأعلى"
+}
+
+
+def _candidate_block(c: dict, rank: int) -> List[str]:
+    side_ar = "شراء" if c.get("side") == "BUY" else "بيع"
+    zone = c.get("entry_zone", {})
+    entry, stop = c.get("entry_reference"), c.get("stop_loss_reference")
+    risk = abs(float(entry) - float(stop)) if entry is not None and stop is not None else None
+    targets = c.get("targets", [])
+    tp_text = " · ".join(
+        f"{fmt_price(t.get('price'))} (+{t.get('points', 0):,.1f})" for t in targets) or "مفيش هدف مرصود"
+    rr = c.get("first_target_rr")
+    rr_note = "" if c.get("rr_reliable") else " ⚠️ غير موثوق"
+    align = c.get("timeframe_alignment", {})
+    checks = c.get("confirmation", {}).get("checks", {})
+    missing = [label for key, label in CHECK_AR.items() if not checks.get(key)]
+    lines = [
+        f"#{rank} {side_ar} | {fmt_price(zone.get('low'))}–{fmt_price(zone.get('high'))} | دخول مرجعي {fmt_price(entry)}",
+        f"   وقف {fmt_price(stop)}" + (f" (مخاطرة {risk:,.1f})" if risk is not None else "") + f" | أهداف: {tp_text}",
+        f"   RR {rr}{rr_note} | البعد {c.get('distance_source_atr')} ATR-فريم-المنطقة | درجة المنطقة {c.get('zone_score')}",
+        f"   فريمات المنطقة: {tf_names_ar(c.get('zone_timeframes'))} | موافقة: {tf_names_ar(align.get('aligned_names'))}"
+        f" | ضدها: {tf_names_ar(align.get('opposed_names'))}",
+    ]
+    if c.get("tier") == "ROCKET":
+        lines.append("   ✅ كل شروط الانعكاس متحققة")
+    else:
+        lines.append("   ناقص: " + ("، ".join(missing) if missing else "—"))
+    return lines
+
+
+def build_telegram_report(result: dict) -> str:
+    decision_labels = {
+        "DATA_INVALID": "توقف — بيانات غير صالحة",
+        "WAIT_FOR_CONFIRMATION": "انتظار تأكيد",
+        "CONDITIONAL_SETUP_CONFIRMED": "إعداد تحليلي مكتمل — اختبار افتراضي فقط",
+        "WAIT_FOR_SETUP": "انتظار تكوّن الإعداد",
+        "WAIT_FOR_PRICE": "انتظار وصول السعر للمنطقة",
+        "STRONG_OPPORTUNITIES_DETECTED_REVIEW_REQUIRED": "فيه نقط قوية — مراجعة مطلوبة",
+        "NO_TRADE": "مفيش فرصة مستوفية — NO TRADE"
+    }
+    direction_labels = {"BULLISH": "صاعد", "BEARISH": "هابط", "RANGE": "عرضي", "NEUTRAL": "محايد"}
+    market = result["market"]
+    cond = result.get("market_conditions", {})
+    tiers = result.get("entry_tiers", {})
+    quality = result["data_validation"]
+    live = result.get("price_source") == "LIVE_QUOTE"
+    health = quality.get("engine_health", {})
+    lines = [
+        f"📊 {ENGINE_NAME} | {SYMBOL} | v{VERSION}",
+        f"السعر: {fmt_price(result['current_price'])} ({'لحظي' if live else 'آخر إغلاق 15د'})"
+        f" | الاتجاه: {direction_labels.get(market['directional_bias'], market['directional_bias'])}"
+        f" (توافق {market['timeframe_alignment_score']})",
+        f"القرار: {decision_labels.get(result.get('decision'), result.get('decision'))}"
+        f" | البيانات: {quality['status']} ({health.get('usable_timeframes', 0)}/{health.get('expected_timeframes', len(TIMEFRAMES))} فريم)"
+    ]
+    if quality.get("blockers"):
+        lines.append("⛔ " + "؛ ".join(quality["blockers"][:5]))
+    for w in cond.get("warnings", []):
+        if not live or "لحظي" not in w:
+            lines.append(w)
+
+    # 1) Rocket
+    lines.extend(["", "🚀 نقط صاروخية (انعكاس مؤكد بكل الشروط)"])
+    rockets = tiers.get("rocket", [])
+    if rockets:
+        for i, c in enumerate(rockets, 1):
+            lines.extend(_candidate_block(c, i))
+    else:
+        lines.append("مفيش حاليًا. الشروط: فريم 4س+ ولمس ورفض وإزاحة وسحب سيولة وCHoCH وتوافق "
+                     f"{ROCKET_MIN_ALIGNED_TFS} فريمات — ومش بنخفّضها عشان نملا القسم.")
+
+    # 2) Near points
+    for side_key, title in (("buy", "🟢 شراء — نقط قريبة (ناقصها تأكيد)"),
+                            ("sell", "🔴 بيع — نقط قريبة (ناقصها تأكيد)")):
+        lines.extend(["", title])
+        items = tiers.get("near", {}).get(side_key, [])
+        if not items:
+            lines.append("مفيش نقطة قريبة.")
+        for i, c in enumerate(items, 1):
+            lines.extend(_candidate_block(c, i))
+
+    # 3) Lead scenario
+    lead = result.get("scenario_lead", {})
+    lines.extend(["", "🧭 السيناريو المرجّح"])
+    if lead.get("lead"):
+        lines.append(f"{lead['lead_ar']} — ثقة {lead['confidence']}")
+        lines.append("السبب: " + lead.get("reason_ar", ""))
+        path_items = []
+        for item in lead.get("path", [])[:3]:
+            if "level" in item:
+                path_items.append(fmt_price(item["level"]))
+            elif "zone" in item and len(item["zone"]) == 2:
+                path_items.append(f"{fmt_price(item['zone'][0])}–{fmt_price(item['zone'][1])}")
+        if path_items:
+            lines.append("المسار لو اتفعّل: " + " ← ".join(path_items))
+        if lead.get("trigger"):
+            lines.append("بيتفعّل بـ: " + (
+                "تحول هيكلي صاعد على 15د/1س ثم إغلاق فوق أقرب قمة" if lead["lead"] == "BULLISH"
+                else "تحول هيكلي هابط على 15د/1س ثم إغلاق تحت أقرب قاع"))
+        if lead.get("invalidation"):
+            lines.append("بيبطل لو: " + (
+                "إغلاق حاسم تحت آخر قاع 15د" if lead["lead"] == "BULLISH"
+                else "إغلاق حاسم فوق آخر قمة 15د"))
+    else:
+        lines.append(lead.get("reason_ar", "مفيش ترجيح."))
+    lines.append("ملحوظة: ده ترجيح من اتفاق الفريمات، مش توقع مؤكد.")
+
+    # 4) Liquidity
+    liq = result.get("liquidity", {})
+    up, down = liq.get("nearest_above"), liq.get("nearest_below")
+    lines.extend(["", "💧 السيولة",
+                  f"أقرب فوق: {fmt_price(up['price']) if up else 'مفيش'} | أقرب تحت: {fmt_price(down['price']) if down else 'مفيش'}"
+                  f" | آخر سحب سيولة: {'تم رصد سحب حديث' if liq.get('recent_sweep') else 'مفيش'}"])
+
+    # 5) Hidden points
+    hidden = result.get("hidden_points", {})
+    lines.extend(["", "🕵️ مستويات مخفية/مهمة (مستنتجة من الشموع)"])
+    for label, lv_key, pool_key in (("فوق", "key_levels_above", "liquidity_pools_above"),
+                                    ("تحت", "key_levels_below", "liquidity_pools_below")):
+        parts = [f"{x['name']} {fmt_price(x['price'])}" for x in hidden.get(lv_key, [])[:3]]
+        parts += [f"{x['meaning_ar'].split(' —')[0]} {fmt_price(x['price'])} ({TF_AR.get(x['timeframe'], x['timeframe'])})"
+                  for x in hidden.get(pool_key, [])[:2]]
+        lines.append(f"{label}: " + (" | ".join(parts) if parts else "مفيش"))
+
+    # 6) Far (collapsed)
+    far = tiers.get("far_count", {})
+    lines.extend(["", f"📂 نقط بعيدة (للسياق بس): شراء {far.get('buy', 0)} | بيع {far.get('sell', 0)}"])
+    for side_key, label in (("buy", "شراء"), ("sell", "بيع")):
+        for c in tiers.get("far_top", {}).get(side_key, [])[:2]:
+            z = c.get("entry_zone", {})
+            lines.append(f"- {label} {fmt_price(z.get('low'))}–{fmt_price(z.get('high'))}"
+                         f" | {tf_names_ar(c.get('zone_timeframes'))} | بعد {c.get('distance_source_atr')} ATR")
+
+    best = result.get("entry_analysis", {}).get("best_plan")
+    if best and best.get("entry_basis", {}).get("confirmation", {}).get("confirmed"):
+        lines.extend(["", "🎯 خطة التنفيذ التحليلية"] + format_plan("أفضل مرشح", best))
+    if result.get("structure_conflicts"):
+        lines.append("⚠️ تعارض هيكلي في فريم: " + tf_names_ar(result["structure_conflicts"]))
+    lines.append("تنبيه: بحث واختبار افتراضي فقط — مش أوامر تداول ولا ضمان نتيجة.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # Flask API
 # ---------------------------------------------------------------------------
 
@@ -2154,6 +2562,8 @@ def health():
         "minimum_strong_entry_strength": MIN_STRONG_ENTRY_STRENGTH,
         "minimum_rocket_entry_strength": MIN_ROCKET_ENTRY_STRENGTH,
         "minimum_plan_zone_score": MIN_PLAN_ZONE_SCORE,
+        "stop_buffer_atr": STOP_BUFFER_ATR, "near_source_atr": NEAR_SOURCE_ATR,
+        "quiet_atr_ratio": QUIET_ATR_RATIO, "rocket_min_aligned_timeframes": ROCKET_MIN_ALIGNED_TFS,
         "timestamp_policy": "epoch or timezone-offset timestamps accepted; naive timestamps use configured per-timeframe IANA timezone",
         "engine_health_monitor": "enabled",
         "partial_timeframe_policy": "15min reference required; other timeframes may be excluded with warnings",
@@ -2178,8 +2588,11 @@ def analyze():
                 "message": "Analysis stopped because the candle data failed validation. Correct source timestamps/data and resend; the engine will not shift timestamps or invent candles."
             }
             return jsonify(response), 422
-        result = analyze_market(frames, quality, live_quote)
+        result = analyze_market(frames, quality, live_quote,
+                                news_events=extract_news_events(payload))
         result["telegram_report"] = build_telegram_report(result)
+        if os.getenv("INCLUDE_LEGACY_REPORT", "").strip() in {"1", "true", "yes"}:
+            result["telegram_report_legacy"] = build_telegram_report_legacy(result)
         result["telegram_scenario_report"] = build_scenario_telegram_report(result["market_scenarios"])
         return jsonify(result), 200
     except Exception as exc:
