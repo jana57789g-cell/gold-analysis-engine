@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "8.1.0"
+VERSION = "8.2.0"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -523,17 +523,46 @@ def data_quality_report(frames: Dict[str, List[dict]], errors: List[str],
 # Technical analysis primitives
 # ---------------------------------------------------------------------------
 
+GAP_AWARE_MAX_STEP_SECONDS = 4 * 3600   # gap handling applies to intraday series only
+
+
+def _typical_step(candles: List[dict]) -> Optional[float]:
+    ts = [c.get("_ts") for c in candles[-60:] if c.get("_ts") is not None]
+    diffs = sorted(b - a for a, b in zip(ts, ts[1:]) if b > a)
+    return diffs[len(diffs) // 2] if diffs else None
+
+
+def _is_time_gap(cur: dict, prev: dict, step: Optional[float]) -> bool:
+    if step is None or step > GAP_AWARE_MAX_STEP_SECONDS:
+        return False
+    a, b = cur.get("_ts"), prev.get("_ts")
+    return a is not None and b is not None and (a - b) > 1.5 * step
+
+
 def atr(candles: List[dict], period: int = 14) -> float:
+    """ATR. On intraday series, a true-range term that spans a time gap (weekend,
+    missing candles) uses the candle's own range only, so one gap does not inflate
+    volatility and zone widths for the next `period` candles."""
     if len(candles) < 2:
         return 0.0
+    step = _typical_step(candles)
     trs = []
     for i in range(1, len(candles)):
         cur, prev = candles[i], candles[i - 1]
+        if _is_time_gap(cur, prev, step):
+            trs.append(cur["high"] - cur["low"])
+            continue
         trs.append(max(cur["high"] - cur["low"],
                        abs(cur["high"] - prev["close"]),
                        abs(cur["low"] - prev["close"])))
     sample = trs[-period:]
     return sum(sample) / len(sample) if sample else 0.0
+
+
+def atr_gaps_in_window(candles: List[dict], period: int = 14) -> int:
+    step = _typical_step(candles)
+    window = candles[-(period + 1):]
+    return sum(1 for i in range(1, len(window)) if _is_time_gap(window[i], window[i - 1], step))
 
 
 def pivots(candles: List[dict], left: int = 3, right: int = 3) -> Tuple[List[dict], List[dict]]:
@@ -1735,6 +1764,7 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
             "direction": structure["direction"],
             "bos": structure["bos"], "choch": structure["choch"],
             "atr": round(volatility, 5),
+            "atr_gaps_excluded": atr_gaps_in_window(candles),
             "latest_close": round(candles[-1]["close"], 5),
             "latest_datetime": candles[-1]["datetime"],
             "latest_candle_close_time": candle_end_time(
@@ -2299,6 +2329,11 @@ def build_market_conditions(frames: Dict[str, List[dict]], current_vol: float,
     warnings = []
     if anomaly:
         warnings.append(f"⚡ آخر شمعة 15د شاذة ({anomaly_note}) — أدلة التأكيد المبنية عليها مش موثوقة.")
+    atr_1h_local = atr(frames["1h"]) if len(frames.get("1h", [])) >= 15 else 0.0
+    atr15_above_1h = bool(atr_1h_local > 0 and current_vol > atr_1h_local)
+    if atr15_above_1h:
+        warnings.append(f"⚠️ ATR الـ15د ({current_vol:,.1f}) أكبر من ATR الساعة ({atr_1h_local:,.1f}) — "
+                        "بيانات الـ15د فيها قفزات أو فجوات، والمناطق الصغيرة ممكن تطلع أعرض من الحقيقي.")
     if closed:
         warnings.append("⛔ السوق مقفول (عطلة الأسبوع) — التحليل على آخر بيانات قبل الإغلاق.")
     elif not in_session:
@@ -2315,6 +2350,7 @@ def build_market_conditions(frames: Dict[str, List[dict]], current_vol: float,
         "as_of_utc": now.isoformat(),
         "market_closed": closed, "in_active_session": in_session,
         "market_quiet": quiet,
+        "atr_15m_above_1h": atr15_above_1h,
         "atr_15m_to_4h_ratio": round(ratio, 4) if ratio is not None else None,
         "quiet_threshold": QUIET_ATR_RATIO,
         "news_active": news_active, "news_upcoming": news_upcoming,
@@ -3011,7 +3047,7 @@ def build_trade_desk(result: dict) -> dict:
     desk = {"price": round(current, 2), "atr_1h": round(atr1h, 2), "bias": bias,
             "blocked_now": hard, "warnings": soft,
             "buy": None, "sell": None, "buy_alternative": None, "sell_alternative": None,
-            "rejected": {"buy": [], "sell": []}, "preferred_side": None,
+            "rejected": {"buy": [], "sell": []}, "watch": {}, "preferred_side": None,
             "settings": {"max_distance_atr_1h": DESK_MAX_DISTANCE_ATR, "entry_depth": DESK_ENTRY_DEPTH,
                          "max_risk_atr_1h": DESK_MAX_RISK_ATR, "min_rr": DESK_MIN_RR,
                          "min_conviction": DESK_MIN_CONVICTION},
@@ -3027,15 +3063,24 @@ def build_trade_desk(result: dict) -> dict:
                 plans.append(plan)
             else:
                 z = c.get("entry_zone") or {}
+                tp1 = (c.get("targets") or [{}])[0].get("price")
                 rejected.append({"zone": f"{fmt_price(z.get('low'))}–{fmt_price(z.get('high'))}",
                                  "timeframes": c.get("zone_timeframes", []),
                                  "reason_ar": reason,
+                                 "grade": c.get("grade"),
+                                 "conviction_score": float(c.get("conviction_score") or 0),
+                                 "entry": c.get("entry_reference"),
+                                 "stop": c.get("stop_loss_reference"),
+                                 "tp1": tp1,
                                  "distance": abs(float(c.get("entry_reference", current)) - current)})
         plans.sort(key=lambda p: (-p["desk_score"], p["distance_points"]))
         desk[key] = plans[0] if plans else None
         desk[key + "_alternative"] = plans[1] if len(plans) > 1 else None
         rejected.sort(key=lambda r: r["distance"])
         desk["rejected"][key] = rejected[:3]
+        if rejected:
+            strongest = max(rejected, key=lambda r: (r["conviction_score"], -r["distance"]))
+            desk["watch"][key] = {"nearest": rejected[0], "strongest": strongest}
     picks = [p for p in (desk["buy"], desk["sell"]) if p]
     if picks:
         desk["preferred_side"] = max(picks, key=lambda p: p["desk_score"])["side"]
@@ -3082,6 +3127,14 @@ def _desk_block(p: dict, preferred: bool, blocked: List[str]) -> List[str]:
     return lines
 
 
+def _watch_line(label: str, r: dict) -> str:
+    def px(v):
+        return fmt_price(v) if v is not None else "—"
+    return (f"   {label}: {r['zone']} ({tf_names_ar(r['timeframes'])}) | بعيدة {r['distance']:,.0f} | "
+            f"{r['grade']} ({r['conviction_score']:g}) | دخول {px(r.get('entry'))} · وقف {px(r.get('stop'))} · هدف {px(r.get('tp1'))}"
+            f" | {r['reason_ar']}")
+
+
 def build_trade_desk_lines(desk: dict) -> List[str]:
     lines = ["🎯 غرفة الصفقات — " + desk.get("headline_ar", "")]
     for w in desk.get("warnings", []):
@@ -3094,12 +3147,35 @@ def build_trade_desk_lines(desk: dict) -> List[str]:
             shown += 1
         else:
             word = "شراء" if key == "buy" else "بيع"
-            rej = desk.get("rejected", {}).get(key, [])
-            if rej:
-                r = rej[0]
-                lines.append(f"▫️ {word}: مفيش نقطة مناسبة — أقرب منطقة {r['zone']} ({tf_names_ar(r['timeframes'])}) اترفضت: {r['reason_ar']}")
-            else:
+            w = (desk.get("watch") or {}).get(key)
+            if not w:
                 lines.append(f"▫️ {word}: مفيش مناطق مرصودة.")
+                continue
+            lines.append(f"▫️ {word}: مفيش صفقة مناسبة — للمراقبة بس، مش دخول")
+            near, strong = w["nearest"], w["strongest"]
+            if near is strong:
+                lines.append(_watch_line("الأقرب وهو الأقوى", near))
+            else:
+                lines.append(_watch_line("الأقرب", near))
+                lines.append(_watch_line("الأقوى", strong))
+    return lines
+
+
+def build_scenario_brief_lines(result: dict) -> List[str]:
+    lead = result.get("scenario_lead") or {}
+    pb = result.get("scenario_playbook") or {}
+    lines = ["🧭 السيناريو: " + (f"{lead['lead_ar']} (ثقة {lead['confidence']})" if lead.get("lead") else "محايد")]
+    for icon, key, trig_key, word in (("📈", "up", "confirm_up", "فوق"), ("📉", "down", "confirm_down", "تحت")):
+        steps = (pb.get(key) or [])[:3]
+        trig = pb.get(trig_key)
+        if not steps and not trig:
+            continue
+        path = " ← ".join(fmt_price(x["price"]) for x in steps) or "مفيش مستويات"
+        tail = f" | يتأكد بإغلاق 15د/1س {word} {fmt_price(trig['price'])}" if trig else ""
+        lines.append(f"{icon} {'لو صعد' if key == 'up' else 'لو هبط'}: {path}{tail}")
+    other = pb.get("confirm_down") if lead.get("lead") == "BULLISH" else pb.get("confirm_up")
+    if lead.get("lead") and other:
+        lines.append(f"   السيناريو يبطل لو إغلاق عند {fmt_price(other['price'])} عكس الاتجاه.")
     return lines
 
 
@@ -3158,9 +3234,9 @@ def build_telegram_report(result: dict) -> str:
         weak = sum(1 for k in ("buy", "sell") for c in cands[k] if c.get("grade") == "C")
         mids_n = sum(1 for k in ("buy", "sell") for c in cands[k] if c.get("grade") == "B")
         lines.append(f"\n⚪ ضعيفة (C): {weak} | 🟡 B: {mids_n} — التفاصيل كاملة في التقرير الكامل.")
-        lead = result.get("scenario_lead", {})
-        lines.extend(["", "🧭 السيناريو: " + (f"{lead['lead_ar']} (ثقة {lead['confidence']})" if lead.get("lead") else "محايد")
-                      + " — الخريطة كاملة في تقرير السيناريو."])
+        lines.append("")
+        lines.extend(build_scenario_brief_lines(result))
+        lines.append("   (الخريطة كاملة في تقرير السيناريو)")
         liq = result.get("liquidity", {})
         up, down = liq.get("nearest_active_above"), liq.get("nearest_active_below")
         lines.append(f"💧 أقرب سيولة نشطة: فوق {fmt_price(up['price']) if up else 'مفيش'} | تحت {fmt_price(down['price']) if down else 'مفيش'}"
