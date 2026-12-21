@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "8.3.0"
+VERSION = "8.3.1"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -829,7 +829,10 @@ def combine_zone_confluence(zones: List[dict]) -> List[dict]:
         for candidate in kept:
             overlap = min(zone["high"], candidate["high"]) - max(zone["low"], candidate["low"])
             smaller_width = min(zone["high"] - zone["low"], candidate["high"] - candidate["low"])
-            if smaller_width > 0 and overlap / smaller_width >= 0.35:
+            larger_width = max(zone["high"] - zone["low"], candidate["high"] - candidate["low"])
+            # A very wide zone must not swallow a narrow, precise one.
+            if (smaller_width > 0 and overlap / smaller_width >= 0.35
+                    and larger_width <= 2.5 * smaller_width):
                 match = candidate
                 break
         if match:
@@ -1795,7 +1798,18 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
         votes[vote_dir] += 1
         weighted_votes[vote_dir] += weight
         for side in ("BUY", "SELL"):
-            all_zones[side].extend(build_zones(candles, current, side, tf, excluded_raw))
+            _tf_zones = build_zones(candles, current, side, tf, excluded_raw)
+            _ok = []
+            for _z in _tf_zones:
+                _src = float(_z.get("source_atr") or 0)
+                if _src > 0 and (_z["high"] - _z["low"]) > _src * 2.2:
+                    excluded_raw.append({"side": side, "timeframe": tf, "low": _z["low"], "high": _z["high"],
+                                         "mid": _z["mid"], "reason_code": "TOO_WIDE",
+                                         "reason_ar": "عريضة جدًا — مش نقطة دخول دقيقة",
+                                         "age_candles": _z.get("age_candles", 0)})
+                else:
+                    _ok.append(_z)
+            all_zones[side].extend(_ok)
 
     current_vol = atr(primary)
     conditions = build_market_conditions(frames, current_vol, now, news_events, quote_valid)
