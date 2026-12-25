@@ -1025,6 +1025,11 @@ def make_trade_plan(zone: Optional[dict], side: str, current: float,
         return None
 
     evidence = confirmation_evidence(primary_candles, zone, side, volatility, liquidity, directional_bias)
+    # A price band is not an entry. Do not emit a trade plan until the full
+    # touch + rejection + displacement + fresh structure + sweep/alignment
+    # sequence has been confirmed by the existing evidence engine.
+    if data_blocked or not evidence.get("confirmed"):
+        return None
     expected_bias = "BULLISH" if side == "BUY" else "BEARISH"
     opposite_bias = "BEARISH" if side == "BUY" else "BULLISH"
     aligned = directional_bias == expected_bias
@@ -1059,7 +1064,7 @@ def make_trade_plan(zone: Optional[dict], side: str, current: float,
     return {
         "side": side,
         "setup_type": evidence["setup_type"],
-        "entry_label": "منطقة الدخول المرجعية",
+        "entry_label": "منطقة مرشحة للمراقبة — ليست أمر دخول",
         "entry_zone": {"low": low, "high": high},
         "entry_reference": entry,
         "entry_reference_method": "ZONE_MIDPOINT_REFERENCE_NOT_CONFIRMED_EXECUTION_TICK",
@@ -1542,15 +1547,24 @@ def build_research_candidate(zone: dict, side: str, current: float,
         (10.0 if alignment else 0.0) +
         5.0 * min(tf_count / 3.0, 1.0)
     )), 1)
-    strong = (setup_strength >= MIN_STRONG_ENTRY_STRENGTH and
-              float(zone.get("score", 0)) >= 65 and
-              zone.get("reference_basis") != "CONFIRMED_15MIN_SWING_REFERENCE_NOT_ORDER_BLOCK")
-    rocket = (setup_strength >= MIN_ROCKET_ENTRY_STRENGTH and
+    # Strict activation gate: high zone/setup scores are research rankings only.
+    # A candidate is called STRONG only after all execution blockers are cleared
+    # and the confirmation sequence is complete.
+    activation_ready = bool(
+        evidence.get("confirmed") and not data_blocked and not execution_missing and
+        aligned_tfs >= 3 and assessed_tfs >= 4 and tf_alignment_ratio >= 0.60 and
+        zone.get("reference_basis") != "CONFIRMED_15MIN_SWING_REFERENCE_NOT_ORDER_BLOCK"
+    )
+    strong = (activation_ready and
+              setup_strength >= MIN_STRONG_ENTRY_STRENGTH and
+              float(zone.get("score", 0)) >= 65)
+    rocket = (strong and setup_strength >= MIN_ROCKET_ENTRY_STRENGTH and
               float(zone.get("score", 0)) >= 78 and tf_count >= 2 and
-              confirmation_score >= 0.55 and
+              confirmation_score >= 0.70 and
               bool(checks.get("liquidity_sweep")) and
               bool(checks.get("directional_displacement")) and
-              bool(checks.get("fresh_bos") or checks.get("fresh_choch")))
+              bool(checks.get("fresh_bos") or checks.get("fresh_choch")) and
+              bool(checks.get("rejection_candle")))
     if data_blocked:
         execution_status = "DATA_REVIEW_REQUIRED"
     elif not execution_checks["execution_distance_threshold"]:
@@ -1603,13 +1617,21 @@ def build_research_candidate(zone: dict, side: str, current: float,
             "contradictory_names": contradictory_names
         },
         "confirmation": evidence,
+        "activation_gate": {
+            "passed": activation_ready,
+            "requires_confirmed_sequence": True,
+            "minimum_aligned_timeframes": 3,
+            "minimum_assessed_timeframes": 4,
+            "minimum_alignment_ratio": 0.60,
+            "note": "قوة المنطقة وحدها لا تنشئ إشارة دخول؛ المنطقة غير المؤكدة للمراقبة فقط."
+        },
         "conditions_met": met_conditions,
         "conditions_missing": missing_conditions,
         "execution_eligibility_checks": execution_checks,
         "execution_blockers": execution_missing,
         "execution_status": execution_status,
         "execution_ready": not execution_missing,
-        "discovery_status": "STRONG_ENTRY_CANDIDATE" if strong else "RESEARCH_CANDIDATE",
+        "discovery_status": "CONFIRMED_STRONG_CANDIDATE" if strong else "WATCH_ZONE_NOT_AN_ENTRY",
         "directional_alignment": alignment,
         "zone_age_candles": zone.get("age_candles"),
         "zone_tests": zone.get("tests"),
@@ -1687,7 +1709,10 @@ def build_candidate_map(current: float, volatility: float,
                                        if abs(float(z["low"]) - float(item["entry_zone"]["low"])) < 1e-3), False))
         item["tier"] = classify_candidate_tier(item, conditions, data_blocked)
         item["is_rocket_candidate"] = item["tier"] == "ROCKET"
-        item["is_strong_entry_candidate"] = item["tier"] in ("ROCKET", "STRONG")
+        item["is_strong_entry_candidate"] = (item["tier"] in ("ROCKET", "STRONG") and
+                                              item.get("activation_gate", {}).get("passed") is True and
+                                              item.get("confirmation", {}).get("confirmed") is True and
+                                              item.get("execution_ready") is True)
         item["discovery_status"] = {"ROCKET": "ROCKET_CANDIDATE", "STRONG": "NEAR_STRONG_CANDIDATE"}.get(
             item["tier"], "FAR_CONTEXT_CANDIDATE")
     rank = lambda x: (
@@ -2393,8 +2418,10 @@ def classify_candidate_tier(c: dict, conditions: Optional[dict], data_blocked: b
     htf_zone = bool(set(c.get("zone_timeframes", [])) & HTF_ZONE_TIMEFRAMES)
     zone_score = float(c.get("zone_score") or 0)
     tradable = bool((conditions or {}).get("tradable", True)) and not data_blocked
+    activation = c.get("activation_gate", {})
     rocket = bool(
-        conf.get("reversal_confirmed") and htf_zone and near and
+        activation.get("passed") is True and conf.get("confirmed") is True and
+        c.get("execution_ready") is True and conf.get("reversal_confirmed") and htf_zone and near and
         align.get("aligned_timeframes", 0) >= ROCKET_MIN_ALIGNED_TFS and
         zone_score >= MIN_PLAN_ZONE_SCORE and c.get("rr_reliable") and
         checks.get("zone_touched_recently") and checks.get("liquidity_sweep") and
@@ -2402,7 +2429,10 @@ def classify_candidate_tier(c: dict, conditions: Optional[dict], data_blocked: b
         checks.get("rejection_candle") and tradable)
     if rocket:
         return "ROCKET"
-    if (near and zone_score >= 65 and
+    activation = c.get("activation_gate", {})
+    if (near and zone_score >= 65 and activation.get("passed") is True and
+            conf.get("confirmed") is True and c.get("execution_ready") is True and
+            not data_blocked and
             c.get("reference_basis") != "CONFIRMED_15MIN_SWING_REFERENCE_NOT_ORDER_BLOCK"):
         return "STRONG"
     return "FAR"
