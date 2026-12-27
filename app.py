@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "9.1.4"
+VERSION = "9.2.0"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -221,8 +221,8 @@ def find_source_timezone(payload: Any, timeframe: str,
             zone = unique[0] if unique else ""
         if not zone:
             zone = os.getenv("SOURCE_TIMEZONE", "").strip()
-        if not zone:
-            zone = DEFAULT_SOURCE_TIMEZONES.get(timeframe, "")
+        # Naive timestamps require an explicit source timezone in payload or environment.
+        # Do not silently infer exchange/server timezone from a hard-coded default.
     if not zone:
         return None
     if zone.lower() in {"exchange_local", "local", "server_local"}:
@@ -421,6 +421,33 @@ def normalize_payload(payload: Any) -> Tuple[Dict[str, List[dict]], List[str], L
         elif len(complete) < PREFERRED_COMPLETE_CANDLES:
             notes.append(f"{tf}:degraded_candle_count:{len(complete)}<{PREFERRED_COMPLETE_CANDLES}")
         frames[tf] = complete
+
+    # Align every timeframe to a single as-of timestamp: the close of the latest
+    # completed 15-minute candle. This prevents higher-timeframe look-ahead.
+    primary = frames.get("15min") or []
+    if primary:
+        cutoff_dt = candle_end_time(
+            datetime.fromtimestamp(primary[-1]["_ts"], tz=timezone.utc), "15min")
+        cutoff_ts = cutoff_dt.timestamp()
+        for tf, candles in list(frames.items()):
+            before = len(candles)
+            aligned = [
+                candle for candle in candles
+                if candle_end_time(
+                    datetime.fromtimestamp(candle["_ts"], tz=timezone.utc), tf
+                ).timestamp() <= cutoff_ts
+            ]
+            frames[tf] = aligned
+            dropped = before - len(aligned)
+            diagnostics.setdefault(tf, {})["asof_cutoff_utc"] = cutoff_dt.isoformat()
+            diagnostics[tf]["dropped_after_primary_cutoff"] = dropped
+            diagnostics[tf]["synchronized_complete_count"] = len(aligned)
+            if dropped:
+                notes.append(f"{tf}:dropped_{dropped}_candles_after_15min_asof_cutoff")
+            if tf != "15min" and len(aligned) < MIN_COMPLETE_CANDLES:
+                errors.append(
+                    f"{tf}:insufficient_synchronized_candles:{len(aligned)}<{MIN_COMPLETE_CANDLES}"
+                )
 
     return frames, errors, notes, diagnostics
 
@@ -830,6 +857,164 @@ def build_zones(candles: List[dict], current: float, side: str, tf: str,
     return zones
 
 
+
+
+def detect_wyckoff_price_action_events(candles: List[dict], timeframe: str,
+                                      lookback: int = 20) -> List[dict]:
+    """Flag OHLC-only spring/upthrust-like sweeps; not full Wyckoff phase analysis."""
+    if len(candles) < lookback + 1:
+        return []
+    events = []
+    start = max(lookback, len(candles) - 8)
+    for i in range(start, len(candles)):
+        prior = candles[max(0, i-lookback):i]
+        if len(prior) < lookback:
+            continue
+        bar = candles[i]
+        range_low = min(float(x["low"]) for x in prior)
+        range_high = max(float(x["high"]) for x in prior)
+        candle_range = max(float(bar["high"] - bar["low"]), 1e-9)
+        lower_wick = min(float(bar["open"]), float(bar["close"])) - float(bar["low"])
+        upper_wick = float(bar["high"]) - max(float(bar["open"]), float(bar["close"]))
+        if float(bar["low"]) < range_low and float(bar["close"]) > range_low and lower_wick / candle_range >= 0.25:
+            events.append({
+                "timeframe": timeframe, "event": "SPRING_LIKE_LIQUIDITY_SWEEP",
+                "side": "BUY", "reference_price": round(range_low, 5),
+                "extreme_price": round(float(bar["low"]), 5),
+                "datetime": bar.get("datetime"), "wick_ratio": round(lower_wick/candle_range, 3),
+                "confirmation": "OHLC_PRICE_ACTION_ONLY_VOLUME_UNCONFIRMED"
+            })
+        if float(bar["high"]) > range_high and float(bar["close"]) < range_high and upper_wick / candle_range >= 0.25:
+            events.append({
+                "timeframe": timeframe, "event": "UPTHRUST_LIKE_LIQUIDITY_SWEEP",
+                "side": "SELL", "reference_price": round(range_high, 5),
+                "extreme_price": round(float(bar["high"]), 5),
+                "datetime": bar.get("datetime"), "wick_ratio": round(upper_wick/candle_range, 3),
+                "confirmation": "OHLC_PRICE_ACTION_ONLY_VOLUME_UNCONFIRMED"
+            })
+    return events[-6:]
+
+
+def build_fvg_zones(candles: List[dict], current: float, side: str, tf: str) -> List[dict]:
+    """Detect three-candle ICT-style fair-value gaps from OHLC only.
+
+    These are price-imbalance proxies, not evidence of institutional orders.
+    Fully mitigated, invalidated, wrong-side, or excessively wide gaps are excluded.
+    """
+    volatility = atr(candles)
+    if volatility <= 0 or len(candles) < 3:
+        return []
+    zones = []
+    for i in range(2, len(candles)):
+        left, impulse, right = candles[i-2], candles[i-1], candles[i]
+        if side == "BUY":
+            if right["low"] <= left["high"]:
+                continue
+            low, high = float(left["high"]), float(right["low"])
+            directional_body = float(impulse["close"] - impulse["open"])
+            fully_mitigated = any(float(x["low"]) <= low for x in candles[i+1:])
+            wrong_side = (low + high) / 2 >= current
+        else:
+            if right["high"] >= left["low"]:
+                continue
+            low, high = float(right["high"]), float(left["low"])
+            directional_body = float(impulse["open"] - impulse["close"])
+            fully_mitigated = any(float(x["high"]) >= high for x in candles[i+1:])
+            wrong_side = (low + high) / 2 <= current
+        width = high - low
+        age = len(candles) - 1 - i
+        body = max(0.0, directional_body)
+        if width <= max(0.03 * volatility, 0.01) or width > 1.8 * volatility:
+            continue
+        if body < 0.45 * volatility or age > 180 or fully_mitigated or wrong_side:
+            continue
+        later = candles[i+1:]
+        tests = sum(1 for j, x in enumerate(later)
+                    if ((x["low"] <= high and x["high"] >= low) and
+                        (j == 0 or not (later[j-1]["low"] <= high and later[j-1]["high"] >= low))))
+        freshness = max(0.0, 1.0 - age / 180.0)
+        impulse_score = min(1.0, body / (1.5 * volatility))
+        gap_score = min(1.0, width / (0.8 * volatility))
+        score = min(94.0, 54.0 + 18.0 * impulse_score + 12.0 * gap_score + 10.0 * freshness - min(tests, 3) * 3.0)
+        mid = (low + high) / 2
+        zones.append({
+            "side": side, "timeframe": tf, "low": round(low, 5), "high": round(high, 5),
+            "mid": round(mid, 5), "score": round(score, 1),
+            "age_candles": age, "tests": tests, "source_atr": round(volatility, 5),
+            "wide_zone": False, "impulse_strength": round(impulse_score, 3),
+            "reaction_strength": round(min(1.0, body / max(volatility, 1e-9)), 3),
+            "distance": round(abs(current-mid), 5),
+            "distance_atr": round(abs(current-mid)/volatility, 2),
+            "strength_label": "STRONG" if score >= 75 else "MODERATE" if score >= 60 else "WEAK",
+            "status": "UNMITIGATED_FVG_OHLC_PROXY", "zone_type": "FVG",
+            "reference_basis": "FAIR_VALUE_GAP_OHLC_PROXY"
+        })
+    return zones
+
+
+def build_order_block_zones(candles: List[dict], current: float, side: str, tf: str) -> List[dict]:
+    """Detect conservative OHLC order-block proxies after a displacement break.
+
+    This is a mechanical last-opposing-candle heuristic; it cannot identify
+    actual institutional orders, resting liquidity, or hidden order flow.
+    """
+    volatility = atr(candles)
+    if volatility <= 0 or len(candles) < 12:
+        return []
+    zones = []
+    for i in range(10, len(candles)):
+        impulse = candles[i]
+        body = abs(float(impulse["close"] - impulse["open"]))
+        if body < 1.2 * volatility:
+            continue
+        prior = candles[max(0, i-10):i]
+        if side == "BUY":
+            if impulse["close"] <= impulse["open"] or impulse["close"] <= max(x["high"] for x in prior):
+                continue
+            opposing = next((candles[j] for j in range(i-1, max(i-4, -1), -1)
+                             if candles[j]["close"] < candles[j]["open"]), None)
+            if not opposing:
+                continue
+            low, high = float(opposing["low"]), float(opposing["open"])
+            invalidated = any(float(x["close"]) < low for x in candles[i+1:])
+            wrong_side = (low + high) / 2 >= current
+        else:
+            if impulse["close"] >= impulse["open"] or impulse["close"] >= min(x["low"] for x in prior):
+                continue
+            opposing = next((candles[j] for j in range(i-1, max(i-4, -1), -1)
+                             if candles[j]["close"] > candles[j]["open"]), None)
+            if not opposing:
+                continue
+            low, high = float(opposing["open"]), float(opposing["high"])
+            invalidated = any(float(x["close"]) > high for x in candles[i+1:])
+            wrong_side = (low + high) / 2 <= current
+        width = high - low
+        age = len(candles) - 1 - i
+        if width <= 0 or width > 1.8 * volatility or age > 180 or invalidated or wrong_side:
+            continue
+        later = candles[i+1:]
+        tests = sum(1 for j, x in enumerate(later)
+                    if ((x["low"] <= high and x["high"] >= low) and
+                        (j == 0 or not (later[j-1]["low"] <= high and later[j-1]["high"] >= low))))
+        freshness = max(0.0, 1.0 - age / 180.0)
+        impulse_score = min(1.0, body / (2.0 * volatility))
+        score = min(96.0, 62.0 + 18.0 * impulse_score + 10.0 * freshness - min(tests, 3) * 4.0)
+        mid = (low + high) / 2
+        zones.append({
+            "side": side, "timeframe": tf, "low": round(low, 5), "high": round(high, 5),
+            "mid": round(mid, 5), "score": round(score, 1),
+            "age_candles": age, "tests": tests, "source_atr": round(volatility, 5),
+            "wide_zone": False, "impulse_strength": round(impulse_score, 3),
+            "reaction_strength": round(min(1.0, body / max(2.0 * volatility, 1e-9)), 3),
+            "distance": round(abs(current-mid), 5),
+            "distance_atr": round(abs(current-mid)/volatility, 2),
+            "strength_label": "STRONG" if score >= 75 else "MODERATE" if score >= 60 else "WEAK",
+            "status": "UNMITIGATED_ORDER_BLOCK_OHLC_PROXY", "zone_type": "ORDER_BLOCK",
+            "reference_basis": "ORDER_BLOCK_OHLC_PROXY"
+        })
+    return zones
+
+
 def combine_zone_confluence(zones: List[dict]) -> List[dict]:
     ranked = sorted(zones, key=lambda z: (-z["score"], z["distance"]))
     kept = []
@@ -851,6 +1036,9 @@ def combine_zone_confluence(zones: List[dict]) -> List[dict]:
             tfs = set(match["timeframes"])
             is_new_timeframe = zone["timeframe"] not in tfs
             tfs.add(zone["timeframe"])
+            types = set(match.get("zone_types", ["PIVOT_SUPPLY_DEMAND"]))
+            types.add(zone.get("zone_type", "PIVOT_SUPPLY_DEMAND"))
+            match["zone_types"] = sorted(types)
             old_width = float(match["high"]) - float(match["low"])
             new_width = float(zone["high"]) - float(zone["low"])
             best_score = max(float(match["score"]), float(zone["score"]))
@@ -865,6 +1053,7 @@ def combine_zone_confluence(zones: List[dict]) -> List[dict]:
             else:
                 match["timeframes"] = sorted(tfs)
             match["score"] = round(min(98.0, best_score + bonus), 1)
+            match["reference_basis"] = "MULTI_SOURCE_OHLC_ZONE"
         else:
             kept.append({
                 "side": zone["side"], "low": zone["low"], "high": zone["high"],
@@ -877,7 +1066,9 @@ def combine_zone_confluence(zones: List[dict]) -> List[dict]:
                 "reaction_strength": zone["reaction_strength"],
                 "source_atr": zone.get("source_atr"),
                 "wide_zone": bool(zone.get("wide_zone")),
-                "status": zone["status"]
+                "status": zone["status"],
+                "zone_types": [zone.get("zone_type", "PIVOT_SUPPLY_DEMAND")],
+                "reference_basis": zone.get("reference_basis", "DEMAND_SUPPLY_ZONE")
             })
     return sorted(kept, key=lambda z: (z["distance"], -z["score"]))
 
@@ -1743,6 +1934,8 @@ def build_research_candidate(zone: dict, side: str, current: float,
         "setup_strength_score": setup_strength,
         "strength_grade": "STRONG" if strong else "MODERATE" if setup_strength >= 55 else "WEAK",
         "is_strong_entry_candidate": strong,
+        "research_strength_passed": strong,
+        "execution_approved": bool(activation_ready and evidence.get("confirmed") and execution_assessment["ready"]),
         "is_rocket_candidate": rocket,
         "research_grade": "STRONG_CONFLUENCE_WATCH" if strong else "WATCH_ONLY_EVIDENCE_INCOMPLETE",
         "zone_timeframes": zone.get("timeframes", []),
@@ -1780,6 +1973,7 @@ def build_research_candidate(zone: dict, side: str, current: float,
         "zone_age_candles": zone.get("age_candles"),
         "zone_tests": zone.get("tests"),
         "reference_basis": zone.get("reference_basis", "DEMAND_SUPPLY_ZONE"),
+        "zone_types": zone.get("zone_types", [zone.get("zone_type", "PIVOT_SUPPLY_DEMAND")]),
         "status": "PAPER_RESEARCH_ONLY_NOT_AN_EXECUTION_SIGNAL",
         "limitations": [
             "لا توجد منطقة مضمونة أو مستحيلة الكسر.",
@@ -1854,10 +2048,13 @@ def build_candidate_map(current: float, volatility: float,
                                        if abs(float(z["low"]) - float(item["entry_zone"]["low"])) < 1e-3), False))
         item["tier"] = classify_candidate_tier(item, conditions, data_blocked)
         item["is_rocket_candidate"] = item["tier"] == "ROCKET"
-        item["is_strong_entry_candidate"] = (item["tier"] in ("ROCKET", "STRONG") and
-                                              item.get("activation_gate", {}).get("passed") is True and
-                                              item.get("confirmation", {}).get("confirmed") is True and
-                                              item.get("execution_ready") is True)
+        item["research_strength_passed"] = item["tier"] in ("ROCKET", "STRONG")
+        item["is_strong_entry_candidate"] = bool(item["research_strength_passed"])
+        item["execution_approved"] = bool(
+            item.get("activation_gate", {}).get("passed") is True and
+            item.get("confirmation", {}).get("confirmed") is True and
+            item.get("execution_ready") is True
+        )
         item["discovery_status"] = {"ROCKET": "ROCKET_CANDIDATE", "STRONG": "NEAR_STRONG_CANDIDATE"}.get(
             item["tier"], "FAR_CONTEXT_CANDIDATE")
     rank = lambda x: (
@@ -1964,6 +2161,9 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
     weighted_votes = {"BULLISH": 0, "BEARISH": 0, "RANGE": 0}
     all_zones = {"BUY": [], "SELL": []}
     excluded_raw: List[dict] = []
+    zone_detection_counts = {
+        "pivot_supply_demand": 0, "fvg_ohlc_proxy": 0, "order_block_ohlc_proxy": 0
+    }
     for tf in TIMEFRAMES:
         candles = frames.get(tf, [])
         if len(candles) < MIN_COMPLETE_CANDLES:
@@ -2006,7 +2206,13 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
         votes[vote_dir] += 1
         weighted_votes[vote_dir] += weight
         for side in ("BUY", "SELL"):
-            _tf_zones = build_zones(candles, current, side, tf, excluded_raw)
+            _pivot_zones = build_zones(candles, current, side, tf, excluded_raw)
+            _fvg_zones = build_fvg_zones(candles, current, side, tf)
+            _ob_zones = build_order_block_zones(candles, current, side, tf)
+            zone_detection_counts["pivot_supply_demand"] += len(_pivot_zones)
+            zone_detection_counts["fvg_ohlc_proxy"] += len(_fvg_zones)
+            zone_detection_counts["order_block_ohlc_proxy"] += len(_ob_zones)
+            _tf_zones = _pivot_zones + _fvg_zones + _ob_zones
             _ok = []
             for _z in _tf_zones:
                 _src = float(_z.get("source_atr") or 0)
@@ -2066,16 +2272,8 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
             zone["score"] = round(min(99.0, zone["score"] + min(8, max(0, tf_count-1)*2)), 1)
             zone["strength_label"] = "STRONG" if zone["score"] >= 78 else "MODERATE" if zone["score"] >= 65 else "WEAK"
 
-    # Keep every detected confluence zone for the watchlist before execution-quality filters.
-    # Distance and zone-width failures are displayed as blockers, not silently discarded.
-    entry_cap = _entry_cap(_ref_atr(per_tf))
-
-    def _close_enough(z):
-        gap = 0.0 if z["low"] <= current <= z["high"] else min(abs(current - z["low"]), abs(current - z["high"]))
-        return gap <= entry_cap
-
-    buy_zones = [z for z in buy_zones if _close_enough(z)]
-    sell_zones = [z for z in sell_zones if _close_enough(z)]
+    # Preserve distant structural zones in the research watchlist.
+    # Execution planning remains separately distance-gated below.
     buy_watch_zones = list(buy_zones)
     sell_watch_zones = list(sell_zones)
     rejected_width_zones = {
@@ -2185,6 +2383,8 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
                                 if item.get("structure_consistency", {}).get("contradiction")],
         "screening_summary": {**build_screening_summary(current, current_vol, buy_zones, sell_zones),
                               "max_monitor_zone_distance_atr": MAX_MONITOR_ZONE_DISTANCE_ATR,
+                               "discovery_distance_unlimited": True,
+                               "discovery_distance_policy": "No current-price distance cap is applied to the research candidate map; discovery is bounded by available candle history and zone geometry.",
                               "rejected_extreme_zone_count": rejected_extreme_zones},
         "entry_analysis": {
             "buy_plan": buy_plan, "sell_plan": sell_plan,
@@ -2205,7 +2405,22 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
         "data_integrity": build_data_integrity_diagnostics(
             per_tf, liquidity, current, "LIVE_QUOTE" if quote_valid else "LAST_15MIN_CANDLE_CLOSE_NOT_LIVE"),
         "data_validation": quality,
-        "risk_notice": "Research and paper-testing only. No automatic execution; no setup is guaranteed and no score is a win probability."
+        "wyckoff_price_action_events": {
+            tf: detect_wyckoff_price_action_events(candles, tf)
+            for tf, candles in frames.items() if candles
+        },
+        "zone_detection_counts": zone_detection_counts,
+        "method_availability": {
+            "pivot_supply_demand": "AVAILABLE_OHLC",
+            "fair_value_gaps": "AVAILABLE_OHLC_PROXY",
+            "order_blocks": "AVAILABLE_OHLC_PROXY",
+            "wyckoff_price_action_events": "AVAILABLE_OHLC_PROXY_NO_VOLUME_CONFIRMATION",
+            "wyckoff_volume_confirmation": "UNAVAILABLE_NO_VOLUME_DATA",
+            "market_profile_volume_profile": "UNAVAILABLE_NO_VOLUME_DATA",
+            "order_flow_and_order_book": "UNAVAILABLE_NO_ORDER_BOOK_OR_TRADE_TAPE",
+            "institutional_orders": "NOT_OBSERVABLE_FROM_OHLC"
+        },
+        "risk_notice": "Research and paper-testing only. No automatic execution; no setup is guaranteed and no score is a win probability. FVG/OB are OHLC heuristics, not proof of institutional activity."
     }
     # v9.1.4: separate confirmed opportunities from the broader research watchlist.
     # FAR / unconfirmed candidates remain available for inspection, but are no longer
@@ -2230,12 +2445,13 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
         "watchlist_sell": len(sell_research["ranked_candidates"])
     }
     result["entry_analysis"]["discovery_policy"] = (
-        "Only candidates passing the engine strong-entry gate appear as opportunities. "
+        "Research-strong candidates appear as ranked opportunities; execution approval remains a separate gate. "
         "All other detected zones remain in watchlist_candidates and research_candidate_map; "
-        "FAR or unconfirmed candidates are not actionable signals.")
+        "STRONG is a research classification only; FAR or unconfirmed candidates are not actionable signals.")
     result["entry_analysis"]["filters"]["one_best_candidate_only"] = False
     result["entry_analysis"]["filters"]["legacy_best_plan_is_single_summary"] = True
     result["entry_analysis"]["filters"]["discovery_distance_unlimited"] = True
+    result["entry_analysis"]["filters"]["discovery_distance_policy"] = "No current-price distance cap; bounded by source history and structural zone detection."
     result["entry_analysis"]["filters"]["discovery_rank"] = "setup_strength_score_desc"
     result["screening_summary"]["rejected_width_zone_count"] = rejected_width_zones
     result["market_scenarios"] = build_market_scenarios(
@@ -2257,10 +2473,10 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
                    live_quote: Optional[dict] = None,
                    now: Optional[datetime] = None,
                    news_events: Optional[List[dict]] = None) -> dict:
-    """Research-only public interface: market structure and conditional paths only.
+    """Research-only public interface.
 
-    Deliberately omits entry prices, stop-losses, targets, order plans, candidate
-    execution flags, and position-sizing fields.
+    Exposes non-executable candidate references for research/watchlist use.
+    It never authorizes orders or provides position sizing.
     """
     full = _analyze_market_full(frames, quality, live_quote, now, news_events)
     allowed = (
@@ -2270,13 +2486,16 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
         "structure_conflicts", "screening_summary", "price_path",
         "data_integrity", "data_validation", "risk_notice",
         "market_scenarios", "market_conditions", "scenario_lead",
-        "hidden_points", "excluded_zones",
+        "hidden_points", "excluded_zones", "decision",
+        "research_candidate_map", "entry_tiers", "scenario_playbook",
+        "method_availability", "wyckoff_price_action_events", "zone_detection_counts",
     )
     out = {key: full[key] for key in allowed if key in full}
     out["research_only"] = True
+    out["candidate_map_purpose"] = "RESEARCH_WATCHLIST_ONLY_NOT_TRADE_INSTRUCTIONS"
+    out["execution_authorized"] = False
     out["excluded_output_fields"] = [
-        "entry_prices", "stop_loss", "trade_targets", "order_plans",
-        "execution_ready", "position_sizing",
+        "broker_order_payloads", "position_sizing", "automatic_execution",
     ]
     return out
 
@@ -2677,9 +2896,16 @@ def classify_candidate_tier(c: dict, conditions: Optional[dict], data_blocked: b
     if rocket:
         return "ROCKET"
     activation = c.get("activation_gate", {})
-    if (near and zone_score >= 65 and activation.get("passed") is True and
-            conf.get("confirmed") is True and c.get("execution_ready") is True and
-            not data_blocked and
+    # STRONG is a research-quality classification, not an execution approval.
+    # It must not require the price to be near, a live quote, a touch, or a fill.
+    research_alignment = (
+        align.get("aligned_timeframes", 0) >= 2 and
+        float(align.get("alignment_ratio") or 0) >= 0.60 and
+        bool(align.get("four_hour_anchor"))
+    )
+    research_strength = float(c.get("setup_strength_score") or 0) >= MIN_STRONG_ENTRY_STRENGTH
+    if (zone_score >= 65 and research_strength and research_alignment and
+            not data_blocked and htf_zone and
             c.get("reference_basis") != "CONFIRMED_15MIN_SWING_REFERENCE_NOT_ORDER_BLOCK"):
         return "STRONG"
     return "FAR"
@@ -3289,9 +3515,12 @@ def build_clear_levels(frames: Dict[str, List[dict]], result: dict) -> dict:
            "quote_problem": None if live else (result.get("live_quote") or {}).get("reason")}
     # An old close is not the current price: publishing levels on it puts
     # "buy" levels above the real market.
-    if not live and not cond.get("market_closed"):
+    if not live:
         out["quote_problem"] = out.get("quote_problem") or "LIVE_QUOTE_REQUIRED_FOR_PRECISE_ENTRY_LEVELS"
-        out["entry_levels_blocked_reason"] = "السعر المرجعي إغلاق 15 دقيقة وليس سعرًا لحظيًا؛ تم إيقاف مستويات الدخول الدقيقة."
+        out["entry_levels_blocked_reason"] = (
+            "السعر المرجعي إغلاق 15 دقيقة وليس سعرًا لحظيًا؛ "
+            "مستويات الدخول الدقيقة محجوبة حتى وصول سعر مباشر صالح."
+        )
         return out
     if fresh15 == "STALE":
         out["stale"] = True
@@ -3776,9 +4005,10 @@ def health():
         "preferred_complete_candles": PREFERRED_COMPLETE_CANDLES,
         "configured_source_timezone": os.getenv("SOURCE_TIMEZONE") or None,
         "source_timezones_by_timeframe": {
-            tf: os.getenv("SOURCE_TIMEZONE_" + tf.upper()) or DEFAULT_SOURCE_TIMEZONES.get(tf)
+            tf: os.getenv("SOURCE_TIMEZONE_" + tf.upper()) or None
             for tf in TIMEFRAMES
         },
+        "source_timezone_by_timeframe_config": os.getenv("SOURCE_TIMEZONE_BY_TIMEFRAME") or None,
         "candle_timestamp_type": CANDLE_TIMESTAMP_TYPE,
         "live_quote_required": LIVE_QUOTE_REQUIRED,
         "live_quote_max_age_seconds": LIVE_QUOTE_MAX_AGE_SECONDS,
@@ -3789,7 +4019,7 @@ def health():
         "minimum_plan_zone_score": MIN_PLAN_ZONE_SCORE,
         "stop_buffer_atr": STOP_BUFFER_ATR, "near_source_atr": NEAR_SOURCE_ATR,
         "quiet_atr_ratio": QUIET_ATR_RATIO, "rocket_min_aligned_timeframes": ROCKET_MIN_ALIGNED_TFS,
-        "timestamp_policy": "epoch or timezone-offset timestamps accepted; naive timestamps use configured per-timeframe IANA timezone",
+        "timestamp_policy": "epoch or timezone-offset timestamps accepted; naive timestamps require an explicit IANA timezone in payload or environment",
         "engine_health_monitor": "enabled",
         "partial_timeframe_policy": "15min reference required; other timeframes may be excluded with warnings",
         "plan_policy": "discovery_separate_from_execution; all_buy_sell_candidates; strength_first_ranking; conditional_analysis_only; no_auto_execution; standalone_market_scenarios",
