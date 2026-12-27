@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "8.2.0"
+VERSION = "8.3.0"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -1872,8 +1872,9 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
     buy_groups = zone_collections(sorted(buy_zones, key=lambda z: (z["distance"], -z["score"])), current_vol)
     sell_groups = zone_collections(sorted(sell_zones, key=lambda z: (z["distance"], -z["score"])), current_vol)
 
-    # Generate conditional analytical candidates, then retain only the single
-    # strongest candidate. A missing/weak setup remains NO_TRADE / WAIT.
+    # Generate conditional analytical candidates. Pending BUY and SELL areas
+    # are selected independently later; the engine keeps the market analysis and pending-area assessment available
+    # even when a setup is not immediately confirmed.
     buy_candidates = sorted(
         [z for z in buy_zones if z.get("distance_atr") is not None
          and z["distance_atr"] <= MAX_PLAN_DISTANCE_ATR],
@@ -1921,10 +1922,12 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
             decision = "WAIT_FOR_CONFIRMATION"
         else:
             decision = "STRONG_OPPORTUNITIES_DETECTED_REVIEW_REQUIRED"
-    elif bias == "NEUTRAL":
-        decision = "WAIT_FOR_CONFIRMATION"
     else:
-        decision = "NO_TRADE"
+        # Always return a complete market read and conditional pending-area
+        # analysis when data is usable. Lack of a qualifying setup is expressed
+        # as a weak/monitor-only pending area (or no validated zone), never as
+        # a missing-opportunity verdict. Invalid data remains a hard analysis blocker.
+        decision = "PENDING_LEVELS_ANALYSIS"
 
     result = {
         "engine": ENGINE_NAME, "version": VERSION, "symbol": SYMBOL,
@@ -2045,7 +2048,7 @@ def fmt_price(value: Any) -> str:
 
 def format_plan(name: str, plan: Optional[dict]) -> List[str]:
     if not plan:
-        return [f"{name}: لا توجد فرصة تحليلية قريبة مستوفية للشروط حاليًا — NO TRADE."]
+        return [f"{name}: لا توجد خطة مكتملة مستوفية للشروط حاليًا؛ راجع مناطق المراقبة المعلقة والأدلة قبل اعتماد أي مستوى."]
     zone = plan["entry_zone"]
     lines = [
         f"{name} ({'انعكاس' if plan.get('setup_type') == 'REVERSAL' else 'استمرار' if plan.get('setup_type') == 'CONTINUATION' else 'غير مكتمل'}):",
@@ -2075,7 +2078,7 @@ def build_telegram_report_legacy(result: dict) -> str:
         "WAIT_FOR_CONFIRMATION": "انتظار تأكيد",
         "CONDITIONAL_SETUP_CONFIRMED": "إعداد تحليلي مكتمل — اختبار افتراضي فقط",
         "WAIT_FOR_SETUP": "انتظار تكوّن الإعداد",
-        "NO_TRADE": "لا توجد فرصة مستوفية — NO TRADE"
+        "PENDING_LEVELS_ANALYSIS": "تحليل مناطق الشراء والبيع المعلقة"
     }
     direction_labels = {"BULLISH": "صاعد", "BEARISH": "هابط", "RANGE": "عرضي", "NEUTRAL": "محايد"}
 
@@ -2435,55 +2438,81 @@ def build_entry_tiers(candidate_map: dict) -> dict:
 
 def select_pending_reversal_orders(candidate_map: dict, current: float,
                                    volatility: float, data_blocked: bool = False) -> dict:
-    """Select one primary pending BUY and SELL reversal zone, plus one distinct backup."""
+    """Select the best conditional pending BUY and SELL areas independently.
+
+    Selection is analytical, not an execution instruction. A candidate may be
+    retained without a validated profit target, but it is explicitly marked
+    incomplete and no target is fabricated. A wider context limit is used so
+    the report can still show the strongest mapped area when no near-price
+    setup exists.
+    """
     if volatility <= 0:
-        return {"buy": None, "sell": None, "policy": "NO_VALID_ATR"}
+        return {"buy": None, "sell": None, "policy": "VOLATILITY_REFERENCE_UNAVAILABLE",
+                "selection_status": "DATA_REVIEW_REQUIRED"}
 
     def rank(candidate: dict) -> float:
         distance = float(candidate.get("distance_source_atr", candidate.get("distance_atr", 999)) or 999)
-        strength = float(candidate.get("setup_strength_score", 0) or 0)
+        strength = float(candidate.get("conviction_score", candidate.get("setup_strength_score", 0)) or 0)
+        zone_quality = float(candidate.get("zone_score", 0) or 0)
         confirmation = float((candidate.get("confirmation") or {}).get("confirmation_score", 0) or 0)
-        proximity = max(0.0, 1.0 - min(distance, MAX_PLAN_DISTANCE_ATR) / MAX_PLAN_DISTANCE_ATR)
-        # The closest viable reversal areas lead; strength and confirmation break ties.
-        return round(0.35 * strength + 10.0 * confirmation +
-                     55.0 * proximity, 3)
+        alignment = float((candidate.get("timeframe_alignment") or {}).get("alignment_ratio", 0) or 0)
+        proximity = max(0.0, 1.0 - min(distance, MAX_MONITOR_ZONE_DISTANCE_ATR) / MAX_MONITOR_ZONE_DISTANCE_ATR)
+        # Quality/evidence dominate; proximity is only a supporting factor.
+        return round(0.40 * strength + 0.25 * zone_quality +
+                     10.0 * confirmation + 10.0 * alignment + 5.0 * proximity, 3)
 
     out = {}
     for side in ("buy", "sell"):
         candidates = []
         for item in candidate_map.get(side, {}).get("ranked_candidates", []) or []:
             distance = item.get("distance_source_atr", item.get("distance_atr"))
-            if distance is None or float(distance) > MAX_PLAN_DISTANCE_ATR:
+            zone = item.get("entry_zone") or item.get("observed_zone") or {}
+            try:
+                low, high = float(zone.get("low")), float(zone.get("high"))
+                dist = float(distance)
+                zone_score = float(item.get("zone_score", 0) or 0)
+            except (TypeError, ValueError):
                 continue
-            if float(item.get("zone_score", 0) or 0) < 60:
+            if high <= low or dist < 0 or dist > MAX_MONITOR_ZONE_DISTANCE_ATR:
                 continue
-            if not item.get("entry_zone") or not item.get("targets"):
-                # A pending area can be monitored without fabricated targets,
-                # but it is not presented as a complete pending order.
+            # Keep a broad but evidence-based watch candidate; weak areas remain
+            # visibly weak rather than being upgraded to a confirmed setup.
+            if zone_score < 40:
                 continue
             copy = dict(item)
+            copy["entry_zone"] = {"low": round(low, 5), "high": round(high, 5)}
+            copy["entry_reference"] = round((low + high) / 2.0, 5)
             copy["pending_selection_score"] = rank(item)
+            copy["pending_order_type"] = "CONDITIONAL_LIMIT_AREA"
+            copy["pending_activation_rule"] = (
+                "منطقة معلقة للمراقبة؛ لا تُعامل كدخول مؤكد. يُفضّل انتظار سحب السيولة/الرفض "
+                "وتأكيد CHoCH أو BOS على فريم التنفيذ قبل اعتماد التفعيل."
+            )
+            copy["pending_area_status"] = (
+                "DATA_REVIEW_REQUIRED" if data_blocked else
+                "CONDITIONAL_PENDING_AREA" if item.get("confirmation", {}).get("confirmed") else
+                "WAIT_FOR_PRICE_AND_CONFIRMATION"
+            )
+            copy["profit_target_status"] = (
+                "OBSERVED_PROFIT_TARGETS_AVAILABLE" if item.get("targets") else
+                "NO_VALIDATED_PROFIT_TARGET_YET"
+            )
             candidates.append(copy)
         candidates.sort(key=lambda x: (
             -x["pending_selection_score"],
-            float(x.get("distance_source_atr", 999)),
-            -float(x.get("zone_score", 0) or 0)
+            -float(x.get("zone_score", 0) or 0),
+            float(x.get("distance_source_atr", 999))
         ))
-        if not candidates or data_blocked:
+        if not candidates:
             out[side] = None
             continue
-
         primary = candidates[0]
-        primary_zone = primary.get("entry_zone") or {}
-        primary_mid = float(primary.get("entry_reference") or
-                             (float(primary_zone.get("low", 0)) + float(primary_zone.get("high", 0))) / 2)
+        primary_mid = float(primary["entry_reference"])
         backup = None
         merged_close_candidates = []
         for other in candidates[1:]:
             oz = other.get("entry_zone") or {}
-            other_mid = float(other.get("entry_reference") or
-                              (float(oz.get("low", 0)) + float(oz.get("high", 0))) / 2)
-            # Treat nearly identical price areas as one idea, not duplicate pending orders.
+            other_mid = float(other.get("entry_reference") or (float(oz["low"]) + float(oz["high"])) / 2)
             if abs(other_mid - primary_mid) <= max(2.0, volatility * 0.20):
                 merged_close_candidates.append({
                     "low": oz.get("low"), "high": oz.get("high"),
@@ -2493,29 +2522,27 @@ def select_pending_reversal_orders(candidate_map: dict, current: float,
                 continue
             backup = other
             break
-
         primary["selection_role"] = "PRIMARY_PENDING_ORDER"
         primary["selection_reason"] = (
-            "اختيرت بموازنة قوة المنطقة والتوافق والتأكيد والقرب من السعر؛ "
-            "ليست مجرد أقرب مستوى."
+            "اختيرت من أقوى المناطق المرصودة وفق جودة المنطقة وتوافق الفريمات والأدلة والتأكيد؛ "
+            "القرب عامل مساعد وليس العامل الحاسم."
         )
         primary["near_duplicate_areas_merged"] = merged_close_candidates
         if backup:
             backup["selection_role"] = "SECONDARY_BACKUP_AREA"
         out[side] = {
-            "primary": primary,
-            "backup": backup,
-            "candidate_count_within_plan_distance": len(candidates),
+            "primary": primary, "backup": backup,
+            "candidate_count_in_monitor_range": len(candidates),
             "selection_score": primary["pending_selection_score"],
-            "note": "منطقة معلقة تحليلية مش أمر تنفيذ تلقائي؛ يلزم احترام الإبطال وشروط التأكيد."
+            "note": "منطقة تعليق تحليلية مش أمر تنفيذ تلقائي؛ راجع التأكيد والإبطال وجودة الهدف قبل التفعيل."
         }
-
     return {
         **out,
+        "selection_status": "DATA_REVIEW_REQUIRED" if data_blocked else "PENDING_AREAS_SELECTED",
         "policy": (
-            "One primary pending BUY and one primary pending SELL within the plan-distance limit. "
-            "Candidates within 2.0 price units or 0.20 ATR of the primary are treated as duplicate nearby areas; "
-            "one distinct backup is retained. Ranking balances setup strength, confirmation and proximity."
+            "يتم اختيار أقوى منطقة شراء وأقوى منطقة بيع كلٌ على حدة ضمن نطاق المراقبة؛ "
+            "يمكن عرض المنطقة دون هدف ربح معتمد بشرط التصريح بذلك، ولا يتم اختراع أسعار أو أهداف. "
+            "الترتيب مبني على جودة المنطقة والأدلة والتوافق والتأكيد، ثم القرب كعامل مساعد."
         )
     }
 
@@ -2675,7 +2702,7 @@ def build_telegram_report_v79(result: dict) -> str:
         "WAIT_FOR_SETUP": "انتظار تكوّن الإعداد",
         "WAIT_FOR_PRICE": "انتظار وصول السعر للمنطقة",
         "STRONG_OPPORTUNITIES_DETECTED_REVIEW_REQUIRED": "فيه نقط قوية — مراجعة مطلوبة",
-        "NO_TRADE": "مفيش فرصة مستوفية — NO TRADE"
+        "PENDING_LEVELS_ANALYSIS": "تحليل مناطق الشراء والبيع المعلقة"
     }
     direction_labels = {"BULLISH": "صاعد", "BEARISH": "هابط", "RANGE": "عرضي", "NEUTRAL": "محايد"}
     market = result["market"]
@@ -3239,16 +3266,18 @@ def build_telegram_report(result: dict) -> str:
         lines.extend(["", title])
         primary = selection.get("primary")
         if not primary:
-            lines.append("لا توجد منطقة مستوفية لشروط الاختيار حاليًا — لا يتم اختراع نقطة دخول.")
+            reason = (pending.get("policy") or "لا توجد منطقة مؤكدة مستخرجة من البيانات الحالية.")
+            lines.append("لم تُستخرج منطقة صالحة لهذا الاتجاه من البيانات الحالية؛ لا يتم اختراع سعر دخول. " + str(reason))
             continue
         lines.extend(_candidate_evidence_lines(primary, 1, float(current or 0)))
-        lines.append(f"   سعر التعليق المرجعي: {fmt_price(primary.get('entry_reference'))} | وقف الإبطال: {fmt_price(primary.get('stop_loss_reference'))}")
+        lines.append(f"   سعر المنطقة المرجعي: {fmt_price(primary.get('entry_reference'))} | وقف الإبطال التحليلي: {fmt_price(primary.get('stop_loss_reference'))}")
+        lines.append(f"   حالة المنطقة: {primary.get('pending_area_status', 'مراقبة مشروطة')} | {primary.get('pending_activation_rule', '')}")
         targets = primary.get("targets", []) or []
         if targets:
             lines.append("   أهداف الصفقة: " + " | ".join(
                 f"{t.get('name')} {fmt_price(t.get('price'))} (RR {t.get('rr')})" for t in targets[:3]))
         else:
-            lines.append("   لا يوجد هدف فني صالح؛ لا تُعرض الصفقة كخطة مكتملة.")
+            lines.append("   هدف الربح: غير متاح حتى الآن من المستويات الفنية المرصودة؛ المنطقة للمراقبة وليست خطة مكتملة.")
         if primary.get("near_duplicate_areas_merged"):
             lines.append("   تم جمع مناطق متقاربة/متداخلة في نفس الفكرة لتجنب تكرار نقاط الدخول.")
         backup = selection.get("backup")
@@ -3426,7 +3455,7 @@ def health():
         "timestamp_policy": "epoch or timezone-offset timestamps accepted; naive timestamps use configured per-timeframe IANA timezone",
         "engine_health_monitor": "enabled",
         "partial_timeframe_policy": "15min reference required; other timeframes may be excluded with warnings",
-        "plan_policy": "discovery_separate_from_execution; all_buy_sell_candidates; strength_first_ranking; conditional_analysis_only; no_auto_execution; standalone_market_scenarios"
+        "plan_policy": "discovery_separate_from_execution; independent_conditional_pending_buy_and_sell_areas; quality_first_ranking; observed_targets_only; no_auto_execution; standalone_market_scenarios"
     })
 
 
