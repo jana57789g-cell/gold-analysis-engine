@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "9.5.0"
+VERSION = "9.6.0"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["5min", "15min", "1h", "4h", "1day", "1week", "1month"]
@@ -34,20 +34,19 @@ CANDLE_TIMESTAMP_TYPE = os.getenv("CANDLE_TIMESTAMP_TYPE", "open").strip().lower
 if CANDLE_TIMESTAMP_TYPE not in {"open", "close"}:
     raise ValueError("CANDLE_TIMESTAMP_TYPE must be 'open' or 'close'")
 
-# Discovery and execution are deliberately separate.
-# These limits apply only to the legacy near-price execution-plan selector;
-# they must never suppress discovered opportunities from the BUY/SELL lists.
+# v9.6: discovery is not capped by distance or a minimum score.
+# These two thresholds remain ONLY for the legacy compact execution-plan selector.
 MAX_PLAN_DISTANCE_ATR = float(os.getenv("MAX_PLAN_DISTANCE_ATR", "2.0"))
 MIN_PLAN_ZONE_SCORE = float(os.getenv("MIN_PLAN_ZONE_SCORE", "70"))
-MAX_MONITOR_ZONE_DISTANCE_ATR = float(os.getenv("MAX_MONITOR_ZONE_DISTANCE_ATR", "30"))
+# Kept for backward-compatible health/config reporting; no longer used to delete zones.
+LEGACY_MONITOR_DISTANCE_ATR = 30.0  # reporting only; never excludes candidates
+# Research labels rank candidates; they do not decide whether candidates are displayed.
 MIN_STRONG_ENTRY_STRENGTH = float(os.getenv("MIN_STRONG_ENTRY_STRENGTH", "70"))
 MIN_ROCKET_ENTRY_STRENGTH = float(os.getenv("MIN_ROCKET_ENTRY_STRENGTH", "82"))
 if MAX_PLAN_DISTANCE_ATR <= 0:
     raise ValueError("MAX_PLAN_DISTANCE_ATR must be positive")
 if not 0 <= MIN_PLAN_ZONE_SCORE <= 100:
     raise ValueError("MIN_PLAN_ZONE_SCORE must be between 0 and 100")
-if MAX_MONITOR_ZONE_DISTANCE_ATR <= MAX_PLAN_DISTANCE_ATR:
-    raise ValueError("MAX_MONITOR_ZONE_DISTANCE_ATR must exceed MAX_PLAN_DISTANCE_ATR")
 if not 0 <= MIN_STRONG_ENTRY_STRENGTH <= 100 or not 0 <= MIN_ROCKET_ENTRY_STRENGTH <= 100:
     raise ValueError("entry strength thresholds must be between 0 and 100")
 
@@ -60,7 +59,6 @@ ROCKET_MIN_ALIGNED_TFS = int(os.getenv("ROCKET_MIN_ALIGNED_TFS", "4"))
 NEWS_WINDOW_MINUTES = int(os.getenv("NEWS_WINDOW_MINUTES", "30"))
 SESSION_START_UTC = float(os.getenv("SESSION_START_UTC", "7"))        # London open
 SESSION_END_UTC = float(os.getenv("SESSION_END_UTC", "21"))           # New York close
-MAX_NEAR_PER_SIDE = int(os.getenv("MAX_NEAR_PER_SIDE", "3"))
 ROUND_NUMBER_STEP = float(os.getenv("ROUND_NUMBER_STEP", "50"))
 ANOMALY_RANGE_MULT = float(os.getenv("ANOMALY_RANGE_MULT", "6"))     # last 15m candle vs median range of previous 50
 CONTRADICTION_VOTES_FRESH_BREAK = os.getenv("CONTRADICTION_VOTES_FRESH_BREAK", "1") == "1"
@@ -2216,7 +2214,7 @@ def build_candidate_map(current: float, volatility: float,
         "selection_policy": "All detected candidates are retained, including distant levels; ranked primarily by setup strength, then zone quality, timeframe alignment, confirmation and proximity. Confirmation does not delete or demote an otherwise strong distant setup. This ranking is not a win probability.",
         "watchlist_policy": "Discovery is independent from execution eligibility. Missing conditions and distance/geometry blockers are reported on each candidate; they do not delete the candidate.",
         "strength_policy": "setup_strength_score measures technical setup characteristics without treating confirmation as a prerequisite; it is not a win probability.",
-        "rocket_policy": "ROCKET = confirmed REVERSAL (touch + rejection + displacement + liquidity sweep + fresh CHoCH) on a zone from 4h or higher, near price (within NEAR_SOURCE_ATR of the zone's own timeframe ATR), enough aligned timeframes, reliable RR, and tradable market conditions (open, active session, not quiet, no news window). STRONG = near + zone score >= 65 but confirmation incomplete. FAR = everything else (context only).",
+        "rocket_policy": "ROCKET remains a strict confirmed-reversal research label. STRONG = setup strength >= configured threshold, zone score >= 65, at least one aligned assessed higher timeframe, and valid primary data; it does not require a live quote, zone touch, 5m trigger, or execution approval. FAR = remaining detected candidates, retained for context.",
         "no_candidate_reason": {
             "buy": "لم تُستخرج منطقة طلب أو قاع محوري مؤكد أسفل السعر من بيانات 15 دقيقة." if not buy else None,
             "sell": "لم تُستخرج منطقة عرض أو قمة محورية مؤكدة أعلى السعر من بيانات 15 دقيقة." if not sell else None
@@ -2498,14 +2496,15 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
         "buy": sum(1 for z in buy_zones if z.get("width_atr") is None or z["width_atr"] > 2.2),
         "sell": sum(1 for z in sell_zones if z.get("width_atr") is None or z["width_atr"] > 2.2)
     }
-    buy_zones = [z for z in buy_zones if z.get("width_atr") is not None and z["width_atr"] <= 2.2]
-    sell_zones = [z for z in sell_zones if z.get("width_atr") is not None and z["width_atr"] <= 2.2]
+    # v9.6: do not delete wide or distant structural zones from analysis.
+    # They remain visible with width/distance metadata; execution planning below
+    # still checks geometry, price side, stop placement, confirmation and RR.
+    buy_zones = list(buy_watch_zones)
+    sell_zones = list(sell_watch_zones)
     rejected_extreme_zones = {
-        "buy": sum(1 for z in buy_zones if z.get("distance_atr", 1e99) > MAX_MONITOR_ZONE_DISTANCE_ATR),
-        "sell": sum(1 for z in sell_zones if z.get("distance_atr", 1e99) > MAX_MONITOR_ZONE_DISTANCE_ATR)
+        "buy": sum(1 for z in buy_zones if z.get("distance_atr", 1e99) > LEGACY_MONITOR_DISTANCE_ATR),
+        "sell": sum(1 for z in sell_zones if z.get("distance_atr", 1e99) > LEGACY_MONITOR_DISTANCE_ATR)
     }
-    buy_zones = [z for z in buy_zones if z.get("distance_atr") is not None and z["distance_atr"] <= MAX_MONITOR_ZONE_DISTANCE_ATR]
-    sell_zones = [z for z in sell_zones if z.get("distance_atr") is not None and z["distance_atr"] <= MAX_MONITOR_ZONE_DISTANCE_ATR]
     buy_zones.sort(key=lambda z: (-z["score"], z["distance"]))
     sell_zones.sort(key=lambda z: (-z["score"], z["distance"]))
     buy_groups = zone_collections(sorted(buy_zones, key=lambda z: (z["distance"], -z["score"])), current_vol)
@@ -2584,7 +2583,10 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
             "Expose explicit opportunity lifecycle states: waiting, touched, confirmed, or validity review.",
             "Add consolidated multi-timeframe OHLC-derived support/resistance map with overlap merging.",
             "Expose entry precision limitations; no false exact institutional tick claim.",
-            "Keep all structurally detected research zones in watchlists regardless of distance; execution remains separately gated."
+            "Keep all structurally detected research zones in watchlists regardless of distance; execution remains separately gated.",
+            "v9.6.0: remove distance and presentation-count caps from research watchlists; retain all discovered zones.",
+            "v9.6.0: separate STRONG research ranking from full execution activation; live quote, touch, 5m trigger and RR remain execution checks.",
+            "v9.6.0: preserve wide/remote zones as contextual candidates with explicit geometry warnings instead of silently dropping them."
         ],
         "decision": decision, "current_price": round(current, 5),
         "price_source": "LIVE_QUOTE" if quote_valid else "LAST_15MIN_CANDLE_CLOSE_NOT_LIVE",
@@ -2619,10 +2621,10 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
         "structure_conflicts": [tf for tf, item in per_tf.items()
                                 if item.get("structure_consistency", {}).get("contradiction")],
         "screening_summary": {**build_screening_summary(current, current_vol, buy_zones, sell_zones),
-                              "max_monitor_zone_distance_atr": MAX_MONITOR_ZONE_DISTANCE_ATR,
+                              "max_monitor_zone_distance_atr": None, "monitor_distance_cap_enabled": False,
                                "discovery_distance_unlimited": True,
                                "discovery_distance_policy": "No current-price distance cap is applied to the research candidate map; discovery is bounded by available candle history and zone geometry.",
-                              "rejected_extreme_zone_count": rejected_extreme_zones},
+                              "zones_beyond_legacy_monitor_distance_count": rejected_extreme_zones},
         "entry_analysis": {
             "buy_plan": buy_plan, "sell_plan": sell_plan,
             "best_plan": best_plan,
@@ -2707,7 +2709,7 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
     result["entry_analysis"]["opportunity_list_mode"] = "ALL_RESEARCH_CANDIDATES_NOT_CONFIRMED_ENTRIES"
     result["entry_analysis"]["candidate_geometry_field"] = "entry_valid"
     result["entry_analysis"]["execution_approval_field"] = "execution_approved"
-    result["screening_summary"]["rejected_width_zone_count"] = rejected_width_zones
+    result["screening_summary"]["wide_zone_context_count"] = rejected_width_zones
     result["market_scenarios"] = build_market_scenarios(
         current, path, result["scenario_ladder"], per_tf, liquidity, result["data_integrity"])
     result["market_conditions"] = conditions
@@ -3184,11 +3186,12 @@ def classify_candidate_tier(c: dict, conditions: Optional[dict], data_blocked: b
     activation = c.get("activation_gate", {})
     # STRONG is a research-quality classification, not an execution approval.
     # It must not require the price to be near, a live quote, a touch, or a fill.
-    research_alignment = (
-        align.get("aligned_timeframes", 0) >= 2 and
-        float(align.get("alignment_ratio") or 0) >= 0.60 and
-        bool(align.get("four_hour_anchor"))
-    )
+    # STRONG now means strong research evidence, not execution approval.
+    # A single aligned higher timeframe is enough to keep a quality setup visible;
+    # the exact alignment ratio and all missing votes are still reported per candidate.
+    aligned_count = int(align.get("aligned_timeframes", 0) or 0)
+    assessed_count = int(align.get("assessed_timeframes", aligned_count) or 0)
+    research_alignment = aligned_count >= 1 and assessed_count >= 1
     research_strength = float(c.get("setup_strength_score") or 0) >= MIN_STRONG_ENTRY_STRENGTH
     if (zone_score >= 65 and research_strength and research_alignment and
             not data_blocked and htf_zone and
@@ -3209,9 +3212,9 @@ def build_entry_tiers(candidate_map: dict) -> dict:
                                  -x.get("setup_strength_score", 0)))
         far.sort(key=lambda x: -x.get("setup_strength_score", 0))
         out["rocket"].extend(rockets)
-        out["near"][key] = near[:MAX_NEAR_PER_SIDE]
-        out["far_count"][key] = len(far) + max(0, len(near) - MAX_NEAR_PER_SIDE)
-        out["far_top"][key] = (near[MAX_NEAR_PER_SIDE:] + far)[:2]
+        out["near"][key] = near
+        out["far_count"][key] = len(far)
+        out["far_top"][key] = far
     return out
 
 
@@ -3379,8 +3382,8 @@ def build_telegram_report_v79(result: dict) -> str:
                      f"{ROCKET_MIN_ALIGNED_TFS} فريمات — ومش بنخفّضها عشان نملا القسم.")
 
     # 2) Near points
-    for side_key, title in (("buy", "🟢 شراء — نقط قريبة (ناقصها تأكيد)"),
-                            ("sell", "🔴 بيع — نقط قريبة (ناقصها تأكيد)")):
+    for side_key, title in (("buy", "🟢 شراء — كل المرشحات القوية (قريبة وبعيدة)"),
+                            ("sell", "🔴 بيع — كل المرشحات القوية (قريبة وبعيدة)")):
         lines.extend(["", title])
         items = tiers.get("near", {}).get(side_key, [])
         if not items:
@@ -3494,9 +3497,10 @@ def grade_candidate(c: dict, conditions: Optional[dict]) -> dict:
         penalties.append("أدلة التأكيد مبنية على شمعة شاذة (اتخفّضت للنص)")
     score = max(0.0, min(100.0, round(score, 1)))
     raw_grade = "A+" if score >= 75 else "A" if score >= 62 else "B" if score >= 48 else "C"
-    # A/A+ are reserved for candidates that pass actual-price execution checks.
+    # Research grade is never downgraded merely because execution is not ready.
+    # Execution readiness is reported separately so a strong distant setup stays visible.
     grade_ready = bool(c.get("execution_ready") and c.get("activation_gate", {}).get("passed"))
-    grade = raw_grade if grade_ready else ("B" if raw_grade in ("A+", "A") else raw_grade)
+    grade = raw_grade
     move = "ارتداد صاعد" if side == "BUY" else "ارتداد هابط"
     missing = [label for key, label in CHECK_AR.items() if not checks.get(key)]
     done = [label for key, label in CHECK_AR.items() if checks.get(key)]
@@ -3514,7 +3518,7 @@ def grade_candidate(c: dict, conditions: Optional[dict]) -> dict:
         weaknesses.append("ضدها: " + tf_names_ar(opposed))
     weaknesses.extend(penalties)
     if not grade_ready:
-        verdict = "مراقبة فقط — ليست إشارة دخول؛ شروط السعر/العائد/التأكيد/توافق الفريمات غير مكتملة"
+        verdict = f"{GRADE_LABELS[grade]} — مرشح بحثي للمراقبة ({move})؛ التنفيذ غير معتمد وشروط السعر/العائد/التأكيد تُعرض منفصلة"
     elif grade in ("A+", "A"):
         verdict = f"{GRADE_LABELS[grade]} — {move} مؤهل مبدئيًا بعد تحقق شروط التنفيذ"
     elif grade == "B":
@@ -3526,7 +3530,10 @@ def grade_candidate(c: dict, conditions: Optional[dict]) -> dict:
     execution_targets = c.get("execution_targets", [])
     tp1 = execution_targets[0] if execution_targets else (targets[0] if targets else {})
     return {
-        "conviction_score": score, "raw_zone_grade": raw_grade, "grade": grade, "verdict_ar": verdict,
+        "conviction_score": score, "raw_zone_grade": raw_grade, "grade": grade,
+        "research_grade": grade,
+        "execution_grade": "READY_FOR_CONDITIONAL_REVIEW" if grade_ready else "NOT_EXECUTION_APPROVED",
+        "verdict_ar": verdict,
         "strengths": strengths, "weaknesses": weaknesses, "penalties": penalties,
         "playbook": {
             "entry_rule": f"ادخل لما السعر يلمس {fmt_price(zone.get('low'))}–{fmt_price(zone.get('high'))} وتطلع شمعة رفض على 15د/1س",
@@ -4471,7 +4478,8 @@ def health():
         "live_quote_required": LIVE_QUOTE_REQUIRED,
         "live_quote_max_age_seconds": LIVE_QUOTE_MAX_AGE_SECONDS,
         "max_plan_distance_atr": MAX_PLAN_DISTANCE_ATR,
-        "max_monitor_zone_distance_atr": MAX_MONITOR_ZONE_DISTANCE_ATR,
+        "max_monitor_zone_distance_atr": None,
+        "monitor_distance_cap_enabled": False,
         "minimum_strong_entry_strength": MIN_STRONG_ENTRY_STRENGTH,
         "minimum_rocket_entry_strength": MIN_ROCKET_ENTRY_STRENGTH,
         "minimum_plan_zone_score": MIN_PLAN_ZONE_SCORE,
