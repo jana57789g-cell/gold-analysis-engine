@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = ٠٠٠٠٠٠٠٩
+VERSION = "9.3.1"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -174,9 +174,11 @@ def unwrap_payload(payload: Any) -> Any:
     return candidate
 
 
-# Naive timestamps are rejected unless the caller explicitly supplies an IANA timezone.
-# Do not infer UTC or broker-local time from an undocumented convention.
-DEFAULT_SOURCE_TIMEZONES = {}
+# Twelve Data feed is configured to provide all six timeframe timestamps in UTC.
+# Naive timestamps are therefore interpreted as UTC unless an explicit per-feed
+# or per-timeframe timezone override is supplied. Offset-aware timestamps remain
+# authoritative and are normalized to UTC without changing their instant.
+DEFAULT_SOURCE_TIMEZONES = {tf: "UTC" for tf in TIMEFRAMES}
 
 
 def find_source_timezone(payload: Any, timeframe: str,
@@ -219,8 +221,8 @@ def find_source_timezone(payload: Any, timeframe: str,
             zone = unique[0] if unique else ""
         if not zone:
             zone = os.getenv("SOURCE_TIMEZONE", "").strip()
-    if not zone:
-        return None
+        if not zone:
+            zone = DEFAULT_SOURCE_TIMEZONES[timeframe]
     if zone.lower() in {"exchange_local", "local", "server_local"}:
         raise ValueError("source_timezone_must_be_an_iana_timezone_not_a_convention_label")
     try:
@@ -333,7 +335,7 @@ def normalize_payload(payload: Any) -> Tuple[Dict[str, List[dict]], List[str], L
             if source_timezone:
                 notes.append(f"{tf}:naive_timestamps_interpreted_in_timezone:{source_timezone}")
             else:
-                notes.append(f"{tf}:timezone_not_assumed:naive_timestamps_will_be_rejected")
+                notes.append(f"{tf}:timezone_defaulted_to_UTC:naive_timestamps_interpreted_as_UTC")
         except (ValueError, ZoneInfoNotFoundError) as exc:
             errors.append(f"{tf}:{str(exc)}")
             frames[tf] = []
