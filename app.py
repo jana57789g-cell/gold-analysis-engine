@@ -2152,6 +2152,7 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
             "note": "الأوامر المعلقة هي المناطق المؤهلة فقط."
         },
         "support_resistance": levels,
+        "strong_reversal_areas": strong_reversal_areas(discovery_map),
         "liquidity_report": build_liquidity_report(frames, current),
         "price_path": path,
         "data_integrity": build_data_integrity_diagnostics(
@@ -2781,6 +2782,45 @@ def _sanitize_public_result(value: Any, parent_key: str = "") -> Any:
     return value
 
 
+STRONG_REVERSAL_MIN_SCORE = float(os.getenv("STRONG_REVERSAL_MIN_SCORE", "70"))
+
+
+def strong_reversal_areas(candidate_map: dict, limit: int = 4) -> dict:
+    """Read-only view: strong, independent, non-conflicted zones, nearest first."""
+    out = {}
+    for key in ("buy", "sell"):
+        items = [c for c in candidate_map.get(key, {}).get("accepted_candidates", [])
+                 if c.get("evidence_qualified") and c.get("entry_reference") is not None
+                 and c.get("zone_score", 0) >= STRONG_REVERSAL_MIN_SCORE]
+        items.sort(key=lambda c: c["distance_from_current"])
+        out[key] = [{"zone": dict(c["entry_zone"]), "reference_price": c["entry_reference"],
+                     "strength": c["zone_score"], "timeframes": list(c["zone_timeframes"]),
+                     "evidence": list(c["evidence_tags"]), "targets": [dict(t) for t in c["targets"]],
+                     "status": c["qualification"], "notes": list(c["qualification_reasons"])}
+                    for c in items[:limit]]
+    return out
+
+
+def _reversal_section(result: dict) -> List[str]:
+    areas = result.get("strong_reversal_areas", {})
+    lines = ["", "══ ⭐ مناطق الانعكاس القوية ══"]
+    for key, title in (("buy", "🟢 مناطق قوية لانعكاس الشراء"), ("sell", "🔴 مناطق قوية لانعكاس البيع")):
+        lines += ["", title]
+        if not areas.get(key):
+            lines.append("لا توجد منطقة قوية بأدلة كافية حاليًا.")
+        for i, a in enumerate(areas.get(key, []), 1):
+            evidence = "، ".join(EVIDENCE_AR.get(t, t) for t in a["evidence"])
+            state = "مؤهلة" if a["status"] == "QUALIFIED" else "مراقبة: " + "؛ ".join(a["notes"][:2])
+            lines += [f"{i}) {_band(a['zone']['low'], a['zone']['high'])} | قوة {a['strength']:.0f} | {tf_names_ar(a['timeframes'])}",
+                      f"   السعر المرجعي: {fmt_price(a['reference_price'])}",
+                      f"   الأدلة: {evidence}"]
+            lines += [f"   {t['name']}: {fmt_price(t['price'])} — {t['reason_ar']}" for t in a["targets"]]
+            if not a["targets"]:
+                lines.append("   الأهداف: لا يوجد مستوى قوي مرصود")
+            lines.append(f"   الحالة: {state}")
+    return lines
+
+
 def build_telegram_report(result: dict) -> str:
     """Six separate sections; reads the finished decisions and never re-derives them."""
     market = result.get("market", {})
@@ -2817,6 +2857,8 @@ def build_telegram_report(result: dict) -> str:
     by_reason = excluded.get("by_reason", {})
     if by_reason:
         lines.append("🚫 مستبعدة: " + " | ".join(f"{k} ({v})" for k, v in sorted(by_reason.items(), key=lambda kv: -kv[1])))
+
+    lines += _reversal_section(result)
 
     lines += ["", "══ 2) أقوى الدعوم والمقاومات ══"]
     levels = result.get("support_resistance", [])
