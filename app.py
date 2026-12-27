@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "8.1.0"
+VERSION = "8.1.1"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -811,6 +811,12 @@ def build_zones(candles: List[dict], current: float, side: str, tf: str,
 
 
 def combine_zone_confluence(zones: List[dict]) -> List[dict]:
+    """Cluster duplicate/near-identical zones while preserving every source zone.
+
+    A match is made by meaningful interval overlap OR by ATR-scaled midpoint
+    proximity. The strongest source remains the representative zone; we do not
+    stretch its bounds to cover unrelated prices.
+    """
     ranked = sorted(zones, key=lambda z: (-z["score"], z["distance"]))
     kept = []
     for zone in ranked:
@@ -818,7 +824,13 @@ def combine_zone_confluence(zones: List[dict]) -> List[dict]:
         for candidate in kept:
             overlap = min(zone["high"], candidate["high"]) - max(zone["low"], candidate["low"])
             smaller_width = min(zone["high"] - zone["low"], candidate["high"] - candidate["low"])
-            if smaller_width > 0 and overlap / smaller_width >= 0.35:
+            overlap_match = smaller_width > 0 and overlap / smaller_width >= 0.35
+            zone_atr = float(zone.get("source_atr") or 0.0)
+            candidate_atr = float(candidate.get("source_atr") or 0.0)
+            reference_atr = min(x for x in (zone_atr, candidate_atr) if x > 0) if zone_atr > 0 and candidate_atr > 0 else max(zone_atr, candidate_atr)
+            midpoint_tolerance = max(reference_atr * 0.20, abs(float(zone["mid"])) * 0.00001, 0.02)
+            proximity_match = abs(float(zone["mid"]) - float(candidate["mid"])) <= midpoint_tolerance
+            if overlap_match or proximity_match:
                 match = candidate
                 break
         if match:
@@ -1324,6 +1336,34 @@ def build_market_scenarios(current: float, price_path: dict, ladder: dict,
     # Include the first contextual zones independently from execution candidates.
     supply = [zone_item(z, "OVERHEAD_SUPPLY_OR_REACTION_AREA") for z in ladder.get("supply_zones_to_monitor", [])[:5]]
     demand = [zone_item(z, "UNDERLYING_DEMAND_OR_REACTION_AREA") for z in ladder.get("demand_zones_to_monitor", [])[:5]]
+
+    def strongest_nearby_driver(zones: List[dict], side: str) -> Optional[dict]:
+        # Keep the driver genuinely nearby; do not promote a distant zone merely
+        # because its raw score is high. Score is a ranking aid, not probability.
+        eligible = [z for z in zones if z.get("distance_atr") is not None
+                    and float(z.get("distance_atr")) <= 4.0]
+        if not eligible:
+            return None
+        chosen = max(eligible, key=lambda z: (
+            float(z.get("score") or 0) - 6.0 * float(z.get("distance_atr") or 0),
+            float(z.get("score") or 0),
+            -float(z.get("distance_atr") or 0)
+        ))
+        return {
+            "side": side,
+            "zone_low": chosen.get("low"), "zone_high": chosen.get("high"),
+            "reference_price": chosen.get("mid"),
+            "strength_score": chosen.get("score"),
+            "strength": chosen.get("strength"),
+            "distance_atr": chosen.get("distance_atr"),
+            "timeframes": chosen.get("timeframes", []),
+            "tests": chosen.get("tests"),
+            "meaning": "أقوى منطقة قريبة مرشحة للتأثير في السيناريو؛ لا تعتبر تفعيلًا قبل تأكيد حركة السعر."
+        }
+
+    bullish_driver = strongest_nearby_driver(demand, "BUY / DEMAND")
+    bearish_driver = strongest_nearby_driver(supply, "SELL / SUPPLY")
+
     def route(levels, zones, path_items):
         ordered = []
         for item in path_items or []:
@@ -1352,6 +1392,7 @@ def build_market_scenarios(current: float, price_path: dict, ladder: dict,
         "reference_is_live": data_integrity.get("price_reference", {}).get("is_live_quote", False),
         "bullish": {
             "activation": bull_path.get("trigger"),
+            "strongest_nearby_driver": bullish_driver,
             "route_in_order": route(bull_levels, supply, bull_path.get("possible_path", [])),
             "nearby_buy_side_liquidity": bull_levels,
             "potential_reaction_zones": supply,
@@ -1360,6 +1401,7 @@ def build_market_scenarios(current: float, price_path: dict, ladder: dict,
         },
         "bearish": {
             "activation": bear_path.get("trigger"),
+            "strongest_nearby_driver": bearish_driver,
             "route_in_order": route(bear_levels, demand, bear_path.get("possible_path", [])),
             "nearby_sell_side_liquidity": bear_levels,
             "potential_reaction_zones": demand,
@@ -1396,6 +1438,11 @@ def build_scenario_telegram_report(scenarios: dict) -> str:
         "🟢 السيناريو الصاعد",
         f"شرط التفعيل: {ar_trigger(scenarios.get('bullish', {}).get('activation'))}"
     ]
+    driver = scenarios.get("bullish", {}).get("strongest_nearby_driver")
+    if driver:
+        lines.append(f"أقوى منطقة قريبة داعمة للصعود: {fmt(driver.get('zone_low'))}–{fmt(driver.get('zone_high'))} | المرجع {fmt(driver.get('reference_price'))} | القوة {driver.get('strength_score')}/100 | البعد {driver.get('distance_atr')} ATR | الفريمات: {tf_names_ar(driver.get('timeframes', []))}")
+    else:
+        lines.append("أقوى منطقة قريبة داعمة للصعود: لا توجد منطقة طلب ضمن 4 ATR حاليًا.")
     for i, item in enumerate(scenarios.get("bullish", {}).get("route_in_order", [])[:8], 1):
         if "price" in item:
             lines.append(f"{i}) {fmt(item.get('price'))} | {item.get('type', 'مستوى سيولة')} | {item.get('reaction_watch', '')}")
@@ -1403,6 +1450,11 @@ def build_scenario_telegram_report(scenarios: dict) -> str:
             lines.append(f"{i}) منطقة {fmt(item.get('low'))}–{fmt(item.get('high'))} | {item.get('reaction_watch', '')}")
     lines.append(f"إبطال السيناريو: {scenarios.get('bullish', {}).get('invalidation') or 'غير متاح'}")
     lines.extend(["", "🔴 السيناريو الهابط", f"شرط التفعيل: {ar_trigger(scenarios.get('bearish', {}).get('activation'))}"])
+    driver = scenarios.get("bearish", {}).get("strongest_nearby_driver")
+    if driver:
+        lines.append(f"أقوى منطقة قريبة داعمة للهبوط: {fmt(driver.get('zone_low'))}–{fmt(driver.get('zone_high'))} | المرجع {fmt(driver.get('reference_price'))} | القوة {driver.get('strength_score')}/100 | البعد {driver.get('distance_atr')} ATR | الفريمات: {tf_names_ar(driver.get('timeframes', []))}")
+    else:
+        lines.append("أقوى منطقة قريبة داعمة للهبوط: لا توجد منطقة عرض ضمن 4 ATR حاليًا.")
     for i, item in enumerate(scenarios.get("bearish", {}).get("route_in_order", [])[:8], 1):
         if "price" in item:
             lines.append(f"{i}) {fmt(item.get('price'))} | {item.get('type', 'مستوى سيولة')} | {item.get('reaction_watch', '')}")
@@ -1432,6 +1484,7 @@ def build_screening_summary(current: float, volatility: float,
         "zones_meeting_current_plan_distance_and_score": len(both),
         "current_distance_filter_atr": MAX_PLAN_DISTANCE_ATR,
         "current_minimum_score": MIN_PLAN_ZONE_SCORE,
+        "zone_deduplication_policy": "same-side zones merge on >=35% overlap OR ATR-scaled midpoint proximity (20% of the smaller source ATR; minimum 0.02 price units); strongest source remains representative and all source_zones are retained",
         "nearest_buy_zone_distance_atr": min((z.get("distance_atr", 1e99) for z in buy_zones), default=None),
         "nearest_sell_zone_distance_atr": min((z.get("distance_atr", 1e99) for z in sell_zones), default=None),
         "explanation": (
@@ -2866,10 +2919,38 @@ def build_scenario_playbook(current: float, per_tf: Dict[str, dict], liquidity: 
                 swing(("4h", "1day")))
 
     up_trigger, down_trigger = trigger(True), trigger(False)
+
+    def strongest_nearby_candidate(side: str) -> Optional[dict]:
+        eligible = []
+        for candidate in candidate_map.get(side, {}).get("ranked_candidates", []):
+            zone = candidate.get("entry_zone") or candidate.get("observed_zone") or {}
+            distance_atr = candidate.get("distance_source_atr", candidate.get("distance_atr"))
+            if zone.get("low") is None or zone.get("high") is None or distance_atr is None:
+                continue
+            distance_atr = float(distance_atr)
+            if distance_atr > 4.0:
+                continue
+            score = float(candidate.get("conviction_score", candidate.get("setup_strength_score", 0)) or 0)
+            eligible.append((score - 6.0 * distance_atr, score, -distance_atr, candidate, zone))
+        if not eligible:
+            return None
+        _, score, neg_distance, candidate, zone = max(eligible, key=lambda x: (x[0], x[1], x[2]))
+        return {
+            "side": side.upper(), "low": zone.get("low"), "high": zone.get("high"),
+            "reference_price": round((float(zone["low"]) + float(zone["high"])) / 2.0, 5),
+            "strength_score": round(score, 1), "grade": candidate.get("grade"),
+            "distance_atr": round(-neg_distance, 2),
+            "timeframes": candidate.get("zone_timeframes", []),
+            "execution_status": candidate.get("execution_status"),
+            "note": "أقوى مرشح قريب بحسب القوة والمسافة؛ لا يفعّل السيناريو دون تأكيد هيكلي وسلوك سعري."
+        }
+
     return {
         "current": round(current, 2), "lead": lead,
         "up": up_steps, "down": down_steps,
         "confirm_up": up_trigger, "confirm_down": down_trigger,
+        "strongest_nearby_bullish_driver": strongest_nearby_candidate("buy"),
+        "strongest_nearby_bearish_driver": strongest_nearby_candidate("sell"),
         "note": "سلم مستويات مستنتج من الشموع (سيولة + مناطق + قمم/قيعان + أرقام نفسية). الحركة بين المستويات مش مضمونة."
     }
 
@@ -2882,9 +2963,15 @@ def build_scenario_playbook_report(playbook: dict) -> str:
         lines.append("السبب: " + lead.get("reason_ar", ""))
     else:
         lines.append("الأرجح: محايد — استنى كسر واضح لأي اتجاه.")
-    for title, key, trig_key, word in (("📈 لو صعد", "up", "confirm_up", "فوق"),
-                                       ("📉 لو هبط", "down", "confirm_down", "تحت")):
+    for title, key, trig_key, word, driver_key, driver_label in (
+        ("📈 لو صعد", "up", "confirm_up", "فوق", "strongest_nearby_bullish_driver", "أقوى نقطة قريبة داعمة للصعود"),
+        ("📉 لو هبط", "down", "confirm_down", "تحت", "strongest_nearby_bearish_driver", "أقوى نقطة قريبة داعمة للهبوط")):
         lines.extend(["", title])
+        driver = playbook.get(driver_key)
+        if driver:
+            lines.append(f"{driver_label}: {fmt_price(driver.get('low'))}–{fmt_price(driver.get('high'))} | المرجع {fmt_price(driver.get('reference_price'))} | القوة {driver.get('strength_score')}/100 | البعد {driver.get('distance_atr')} ATR | الفريمات {tf_names_ar(driver.get('timeframes', []))}")
+        else:
+            lines.append(f"{driver_label}: لا توجد منطقة مناسبة ضمن 4 ATR حاليًا.")
         trig = playbook.get(trig_key)
         if trig:
             tf = f" ({TF_AR.get(trig['timeframe'], trig['timeframe'])})" if trig.get("timeframe") else ""
@@ -3226,6 +3313,12 @@ def build_telegram_report(result: dict) -> str:
     for key, title in (("bullish", "📈 السيناريو الصاعد"), ("bearish", "📉 السيناريو الهابط")):
         scenario = scenarios.get(key, {})
         lines.extend(["", title, "شرط التأكيد: " + str(scenario.get("activation") or "غير متاح")])
+        driver = scenario.get("strongest_nearby_driver")
+        driver_label = "أقوى نقطة قريبة داعمة للصعود" if key == "bullish" else "أقوى نقطة قريبة داعمة للهبوط"
+        if driver:
+            lines.append(f"{driver_label}: {fmt_price(driver.get('zone_low'))}–{fmt_price(driver.get('zone_high'))} | المرجع {fmt_price(driver.get('reference_price'))} | القوة {driver.get('strength_score')}/100 | البعد {driver.get('distance_atr')} ATR | الفريمات {tf_names_ar(driver.get('timeframes', []))}")
+        else:
+            lines.append(f"{driver_label}: لا توجد منطقة طلب/عرض مناسبة ضمن 4 ATR حاليًا.")
         route_items = scenario.get("route_in_order", [])
         if not route_items:
             lines.append("لا توجد مستويات مسار مرصودة كافية.")
