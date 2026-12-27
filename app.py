@@ -2003,6 +2003,7 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
     result["market_conditions"] = conditions
     result["scenario_lead"] = build_scenario_lead(result["market"], path, per_tf, liquidity, conditions)
     result["hidden_points"] = build_hidden_points(frames, per_tf, liquidity, current)
+    result = attach_market_point_targets(result)
     result["market_point_inventory"] = {
         "operational_zones": {
             "buy": result["reversal_zones"]["all_buy_zones"],
@@ -2949,6 +2950,87 @@ def _all_candidates(result: dict) -> Dict[str, List[dict]]:
     return out
 
 
+def _market_point_targets(price: Any, direction: str, result: dict, limit: int = 3) -> List[dict]:
+    """Return next observed OHLC/liquidity/zone levels beyond a point, never synthetic prices."""
+    if price is None or direction not in ("up", "down"):
+        return []
+    origin = float(price)
+    pool: List[dict] = []
+    def add(value: Any, source: str):
+        if value is None:
+            return
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return
+        if (v > origin + 1e-5) if direction == "up" else (v < origin - 1e-5):
+            pool.append({"price": round(v, 5), "source": source})
+    liq = result.get("liquidity", {})
+    for key in ("equal_highs", "equal_lows", "higher_timeframe_pools", "context_timeframe_pools"):
+        for item in liq.get(key, []) or []:
+            add(item.get("price"), f"سيولة {item.get('timeframe') or '15د'}")
+    hidden = result.get("hidden_points", {})
+    for key in ("key_levels_above", "key_levels_below",
+                "operational_swing_points_above", "operational_swing_points_below",
+                "liquidity_pools_above", "liquidity_pools_below"):
+        for item in hidden.get(key, []) or []:
+            add(item.get("price"), f"{item.get('name') or item.get('type') or 'مستوى مخفي'} {item.get('timeframe') or ''}".strip())
+    for side in ("buy", "sell"):
+        for candidate in (result.get("research_candidate_map", {}).get(side, {}) or {}).get("ranked_candidates", []) or []:
+            z = candidate.get("entry_zone") or candidate.get("observed_zone") or {}
+            add(z.get("low"), f"حد منطقة {side.upper()}")
+            add(z.get("high"), f"حد منطقة {side.upper()}")
+    for scenario_side in ("bullish", "bearish"):
+        for item in (result.get("market_scenarios", {}).get(scenario_side, {}) or {}).get("route_in_order", []) or []:
+            add(item.get("price"), f"مسار {scenario_side}")
+            add(item.get("low"), f"نطاق مسار {scenario_side}")
+            add(item.get("high"), f"نطاق مسار {scenario_side}")
+    # Deduplicate prices while retaining the first provenance label.
+    unique = {}
+    for item in pool:
+        unique.setdefault(item["price"], item)
+    ordered = sorted(unique.values(), key=lambda x: x["price"], reverse=(direction == "down"))
+    return [{"name": f"هدف مراقبة {i+1}", **item} for i, item in enumerate(ordered[:limit])]
+
+
+def attach_market_point_targets(result: dict) -> dict:
+    """Attach next observed levels to each reported market point for downstream consumers."""
+    current = float(result.get("current_price") or 0)
+    hidden = result.get("hidden_points", {})
+    for key, direction in (("key_levels_above", "up"), ("operational_swing_points_above", "up"),
+                           ("liquidity_pools_above", "up"), ("key_levels_below", "down"),
+                           ("operational_swing_points_below", "down"), ("liquidity_pools_below", "down")):
+        for item in hidden.get(key, []) or []:
+            item["projected_targets"] = _market_point_targets(item.get("price"), direction, result)
+    liq = result.get("liquidity", {})
+    for key in ("equal_highs", "equal_lows", "higher_timeframe_pools", "context_timeframe_pools"):
+        for item in liq.get(key, []) or []:
+            price = item.get("price")
+            direction = "up" if price is not None and float(price) >= current else "down"
+            item["projected_targets"] = _market_point_targets(price, direction, result)
+    scenarios = result.get("market_scenarios", {})
+    for key, direction in (("bullish", "up"), ("bearish", "down")):
+        for item in (scenarios.get(key, {}) or {}).get("route_in_order", []) or []:
+            point_price = item.get("price")
+            if point_price is None and item.get("low") is not None and item.get("high") is not None:
+                point_price = item.get("high") if direction == "up" else item.get("low")
+            item["projected_targets"] = _market_point_targets(point_price, direction, result)
+    for side in ("buy", "sell"):
+        direction = "up" if side == "buy" else "down"
+        for candidate in (result.get("research_candidate_map", {}).get(side, {}) or {}).get("ranked_candidates", []) or []:
+            if candidate.get("targets"):
+                candidate["observed_targets"] = [
+                    {"name": t.get("name"), "price": t.get("price"),
+                     "points_from_reference": t.get("points"), "rr_reference": t.get("rr")}
+                    for t in candidate["targets"] if t.get("price") is not None
+                ]
+                candidate["observed_target_source"] = candidate.get("target_method")
+            zone = candidate.get("entry_zone") or {}
+            anchor = zone.get("low") if direction == "up" else zone.get("high")
+            candidate["market_point_targets"] = _market_point_targets(anchor, direction, result)
+    return result
+
+
 def _candidate_evidence_lines(candidate: dict, rank: int, current: float) -> List[str]:
     """Render an observed market area without executable trade instructions."""
     zone = candidate.get("entry_zone") or candidate.get("observed_zone") or {}
@@ -2963,6 +3045,13 @@ def _candidate_evidence_lines(candidate: dict, rank: int, current: float) -> Lis
         f"{rank}) {direction} | {grade} | تقييم الأدلة {score}/100",
         f"   النطاق المرصود: {fmt_price(zone.get('low'))}–{fmt_price(zone.get('high'))} | الفريمات: {tfs or 'غير متاح'}{distance_text}"
     ]
+    observed_targets = candidate.get("observed_targets", []) or []
+    if observed_targets:
+        lines.append("   أهداف النقطة المرصودة: " + " | ".join(
+            f"{t.get('name', 'هدف')} {fmt_price(t.get('price'))}" for t in observed_targets
+        ) + f" | المصدر: {candidate.get('observed_target_source', 'مستويات مرصودة')} ")
+    else:
+        lines.append("   أهداف النقطة المرصودة: غير متاحة من البيانات الحالية — لا يتم اختراع أهداف.")
     strengths = candidate.get("strengths", []) or candidate.get("conditions_met", [])
     weaknesses = candidate.get("weaknesses", []) or candidate.get("conditions_missing", [])
     if strengths:
@@ -2986,6 +3075,16 @@ def _safe_public_candidate(candidate: dict) -> dict:
     zone = out.pop("entry_zone", None)
     if zone is not None:
         out["observed_zone"] = zone
+    # Preserve observed, price-action-derived target levels as research metadata;
+    # do not expose entry/SL execution instructions in the public candidate.
+    raw_targets = out.get("targets", [])
+    if raw_targets:
+        out["observed_targets"] = [
+            {"name": t.get("name"), "price": t.get("price"),
+             "points_from_reference": t.get("points"), "rr_reference": t.get("rr")}
+            for t in raw_targets if t.get("price") is not None
+        ]
+        out["observed_target_source"] = out.get("target_method")
     for key in (
         "entry_reference", "entry_reference_method", "stop_loss_reference", "targets",
         "target_method", "first_target_rr", "risk_points", "stop_basis",
@@ -3074,10 +3173,15 @@ def build_telegram_report(result: dict) -> str:
         if key in seen:
             continue
         seen.add(key)
-        lines.append(f"- {pool.get('type')} {fmt_price(pool.get('price'))} | "
+        p_price = pool.get("price")
+        p_dir = "up" if p_price is not None and float(p_price) >= float(current or 0) else "down"
+        p_targets = _market_point_targets(p_price, p_dir, result)
+        p_targets_text = " | ".join(fmt_price(t["price"]) for t in p_targets) or "لا توجد مستويات تالية مرصودة"
+        lines.append(f"- {pool.get('type')} {fmt_price(p_price)} | "
                      f"الفريم {pool.get('timeframe') or '15د'} | لمسات {pool.get('touches', 0)} "
                      f"| المصدر {pool.get('source', 'OHLC_EQUAL_PIVOTS')} | "
-                     f"{pool.get('liquidity_data_type', 'INFERRED_FROM_CANDLE_PRICE_ACTION_NOT_ORDER_BOOK')}")
+                     f"{pool.get('liquidity_data_type', 'INFERRED_FROM_CANDLE_PRICE_ACTION_NOT_ORDER_BOOK')} "
+                     f"| الأهداف التالية لو استمر السعر في نفس الاتجاه: {p_targets_text}")
 
     hidden = result.get("hidden_points", {})
     for label, key in (("نقاط مخفية أعلى السعر", "key_levels_above"),
@@ -3087,17 +3191,27 @@ def build_telegram_report(result: dict) -> str:
         if not vals:
             lines.append("- لا توجد مستويات مرصودة.")
         for item in vals:
-            lines.append(f"- {item.get('name')} {fmt_price(item.get('price'))} | "
-                         f"الفريم {item.get('timeframe')} | المصدر {item.get('source')}")
+            p_price = item.get("price")
+            p_dir = "up" if label.endswith("أعلى السعر") else "down"
+            p_targets = _market_point_targets(p_price, p_dir, result)
+            p_targets_text = " | ".join(fmt_price(t["price"]) for t in p_targets) or "لا توجد مستويات تالية مرصودة"
+            lines.append(f"- {item.get('name')} {fmt_price(p_price)} | "
+                         f"الفريم {item.get('timeframe')} | المصدر {item.get('source')} "
+                         f"| الأهداف التالية: {p_targets_text}")
 
     for label, key in (("قمم محورية تشغيلية أعلى السعر", "operational_swing_points_above"),
                        ("قيعان محورية تشغيلية أسفل السعر", "operational_swing_points_below")):
         points = hidden.get(key, [])
         lines.append(label + ":")
         for point in points:
-            lines.append(f"- {point.get('type')} {fmt_price(point.get('price'))} | "
+            p_price = point.get("price")
+            p_dir = "up" if label.endswith("أعلى السعر") else "down"
+            p_targets = _market_point_targets(p_price, p_dir, result)
+            p_targets_text = " | ".join(fmt_price(t["price"]) for t in p_targets) or "لا توجد مستويات تالية مرصودة"
+            lines.append(f"- {point.get('type')} {fmt_price(p_price)} | "
                          f"{point.get('timeframe')} | {point.get('datetime')} | "
-                         f"العمر {point.get('age_candles')} شمعة | المصدر {point.get('source')}")
+                         f"العمر {point.get('age_candles')} شمعة | المصدر {point.get('source')} "
+                         f"| الأهداف التالية: {p_targets_text}")
 
     excluded = result.get("excluded_zones", {})
     for key, title in (("buy", "مناطق طلب مستبعدة"), ("sell", "مناطق عرض مستبعدة")):
@@ -3117,7 +3231,10 @@ def build_telegram_report(result: dict) -> str:
             lines.append("لا توجد مستويات مسار مرصودة كافية.")
         for i, item in enumerate(route_items, 1):
             if "price" in item:
-                lines.append(f"{i}) {fmt_price(item.get('price'))} | {item.get('type', 'مستوى مرصود')} | {item.get('reaction_watch', '')}")
+                route_dir = "up" if key == "bullish" else "down"
+                p_targets = _market_point_targets(item.get("price"), route_dir, result)
+                p_targets_text = " | ".join(fmt_price(t["price"]) for t in p_targets) or "لا توجد مستويات تالية مرصودة"
+                lines.append(f"{i}) {fmt_price(item.get('price'))} | {item.get('type', 'مستوى مرصود')} | {item.get('reaction_watch', '')} | الأهداف التالية: {p_targets_text}")
             else:
                 lines.append(f"{i}) نطاق {fmt_price(item.get('low'))}–{fmt_price(item.get('high'))} | {item.get('reaction_watch', '')}")
         lines.append("شرط الإبطال: " + str(scenario.get('invalidation') or "غير متاح"))
