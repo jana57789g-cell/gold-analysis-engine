@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "9.2.0"
+VERSION = "9.3.0"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -174,23 +174,15 @@ def unwrap_payload(payload: Any) -> Any:
     return candidate
 
 
-# All six Twelve Data XAU/USD candle frames are interpreted as UTC when
-# timestamps are naive. Explicit offsets in ISO timestamps remain authoritative.
-DEFAULT_SOURCE_TIMEZONES = {
-    "15min": "UTC", "1h": "UTC", "4h": "UTC",
-    "1day": "UTC", "1week": "UTC", "1month": "UTC",
-}
+# Naive timestamps are rejected unless the caller explicitly supplies an IANA timezone.
+# Do not infer UTC or broker-local time from an undocumented convention.
+DEFAULT_SOURCE_TIMEZONES = {}
 
 
 def find_source_timezone(payload: Any, timeframe: str,
                          timeframe_payload: Any = None) -> Optional[str]:
-    # User-confirmed source convention: every timeframe is UTC. Do not allow
-    # stale imported n8n/Vercel timezone overrides or payload metadata to
-    # reinterpret naive candle timestamps as exchange-local time.
-    if timeframe not in DEFAULT_SOURCE_TIMEZONES:
+    if timeframe not in TIMEFRAMES:
         raise ValueError(f"unsupported_timeframe:{timeframe}")
-    return "UTC"
-
     tf_env = os.getenv("SOURCE_TIMEZONE_" + timeframe.upper(), "").strip()
     if tf_env:
         zone = tf_env
@@ -208,7 +200,6 @@ def find_source_timezone(payload: Any, timeframe: str,
         if not zone and isinstance(timeframe_payload, (dict, list)):
             keys = {"source_timezone", "exchange_timezone", "timezone", "tz"}
             found = []
-
             def walk(obj: Any, depth: int = 0) -> None:
                 if depth > 5:
                     return
@@ -221,7 +212,6 @@ def find_source_timezone(payload: Any, timeframe: str,
                 elif isinstance(obj, list):
                     for item in obj[:5]:
                         walk(item, depth + 1)
-
             walk(timeframe_payload)
             unique = list(dict.fromkeys(found))
             if len(unique) > 1:
@@ -229,8 +219,6 @@ def find_source_timezone(payload: Any, timeframe: str,
             zone = unique[0] if unique else ""
         if not zone:
             zone = os.getenv("SOURCE_TIMEZONE", "").strip()
-        # Naive timestamps require an explicit source timezone in payload or environment.
-        # Do not silently infer exchange/server timezone from a hard-coded default.
     if not zone:
         return None
     if zone.lower() in {"exchange_local", "local", "server_local"}:
@@ -2051,6 +2039,32 @@ def build_candidate_map(current: float, volatility: float,
     buy = [x for x in buy if x]
     sell = [x for x in sell if x]
     for item in buy + sell:
+        zone = item.get("entry_zone", {})
+        zlow, zhigh = zone.get("low"), zone.get("high")
+        touched = bool(item.get("confirmation", {}).get("checks", {}).get("zone_touched_recently"))
+        confirmed = bool(item.get("confirmation", {}).get("confirmed"))
+        if zlow is None or zhigh is None:
+            state = "INVALID_ZONE_GEOMETRY"
+        elif zlow <= current <= zhigh:
+            state = "PRICE_IN_ZONE_AWAIT_CONFIRMATION" if not confirmed else "CONDITIONS_CONFIRMED_REVIEW_EXECUTION"
+        elif item.get("side") == "BUY" and current > zhigh:
+            state = "WAITING_FOR_PRICE_TO_BUY_ZONE"
+        elif item.get("side") == "SELL" and current < zlow:
+            state = "WAITING_FOR_PRICE_TO_SELL_ZONE"
+        elif touched and not confirmed:
+            state = "ZONE_TOUCHED_CONFIRMATION_MISSING"
+        else:
+            state = "PRICE_MOVED_BEYOND_ZONE_REVIEW_VALIDITY"
+        item["opportunity_state"] = state
+        item["price_reached_zone"] = bool(touched or (zlow is not None and zlow <= current <= zhigh))
+        item["activation_confirmed"] = confirmed
+        item["execution_authorized"] = False
+        item["entry_precision"] = {
+            "reference_price": item.get("entry_reference"),
+            "method": "PROXIMAL_ZONE_REFERENCE_NOT_TICK_LEVEL",
+            "exact_execution_tick_claimed": False,
+            "note": "OHLC candles cannot prove queue position, hidden orders, or a unique institutional execution tick. Treat as a conditional reference inside the zone."
+        }
         item.update(grade_candidate(item, conditions))
         item["wide_zone"] = bool(next((z.get("wide_zone") for z in (buy_source if item["side"] == "BUY" else sell_source)
                                        if abs(float(z["low"]) - float(item["entry_zone"]["low"])) < 1e-3), False))
@@ -2080,15 +2094,26 @@ def build_candidate_map(current: float, volatility: float,
     def split(items):
         rockets = [x for x in items if x.get("is_rocket_candidate")]
         strong = [x for x in items if x.get("is_strong_entry_candidate")]
+        # Ranking by conviction and distance are separate views: a far high-quality
+        # zone must not hide the nearest pending zone, and proximity must not inflate quality.
+        nearest_first = sorted(items, key=lambda x: (x.get("distance_atr", float("inf")),
+                                                     -x.get("setup_strength_score", 0),
+                                                     -x.get("zone_score", 0)))
+        states = {}
+        for item in items:
+            state = item.get("opportunity_state", "UNCLASSIFIED")
+            states[state] = states.get(state, 0) + 1
         return {
             "best_research_candidate": items[0] if items else None,
-            "nearest_candidate": min(items, key=lambda x: x["distance_atr"]) if items else None,
+            "nearest_candidate": nearest_first[0] if nearest_first else None,
             "ranked_candidates": items,
+            "nearest_first_candidates": nearest_first,
             "strong_candidates": strong,
             "rocket_candidates": rockets,
             "candidate_count": len(items),
             "strong_candidate_count": len(strong),
-            "rocket_candidate_count": len(rockets)
+            "rocket_candidate_count": len(rockets),
+            "opportunity_state_counts": states
         }
     return {
         "mode": "DISCOVERY_SEPARATE_FROM_EXECUTION",
@@ -2154,6 +2179,63 @@ def build_market_history(frames: Dict[str, List[dict]], current: float) -> dict:
         "timeframes": out,
         "sequence": "تُقرأ القمم والقيعان والإغلاقات زمنيًا؛ لا يُنسب الصعود أو الهبوط إلى سبب غير موجود في بيانات OHLC.",
         "data_scope": "الملخص يستخدم الشموع المتاحة بعد التحقق، وبحد أقصى 300 شمعة لكل فريم."
+    }
+
+
+def build_support_resistance_map(frames: Dict[str, List[dict]], current: float,
+                                 timeframe_analysis: Dict[str, dict],
+                                 buy_zones: List[dict], sell_zones: List[dict]) -> dict:
+    """Evidence-backed structural map; levels are OHLC-derived, not institutional order data."""
+    rows = []
+    for side, zones in (("SUPPORT", buy_zones), ("RESISTANCE", sell_zones)):
+        for zone in zones:
+            tfs = sorted(set(zone.get("timeframes", [])),
+                         key=lambda tf: TIMEFRAMES.index(tf) if tf in TIMEFRAMES else 99)
+            rows.append({
+                "price_low": round(float(zone["low"]), 5),
+                "price_high": round(float(zone["high"]), 5),
+                "reference_price": round(float(zone.get("mid", (zone["low"]+zone["high"])/2)), 5),
+                "level_type": side,
+                "strength_score": round(float(zone.get("score", 0)), 1),
+                "source_timeframes": tfs,
+                "independent_evidence_count": len(set(zone.get("zone_types", [zone.get("zone_type", "OHLC_ZONE")]))) + max(0, len(tfs)-1),
+                "zone_types": zone.get("zone_types", [zone.get("zone_type", "OHLC_ZONE")]),
+                "tests": zone.get("tests"),
+                "age_candles": zone.get("age_candles"),
+                "distance_from_reference": round(abs(current-float(zone.get("mid", current))), 5),
+                "status": zone.get("status", "OHLC_DERIVED_REVIEW_REQUIRED"),
+                "source_basis": zone.get("reference_basis", "PIVOT_SUPPLY_DEMAND_OHLC_PROXY"),
+                "role_reversal_possible": True,
+                "liquidity_context": "See liquidity pools at the same/adjacent prices; OHLC does not expose resting orders."
+            })
+    # Merge overlapping price bands so one institutional-looking area is not duplicated.
+    rows.sort(key=lambda x: (x["level_type"], x["price_low"], x["price_high"]))
+    merged = []
+    for row in rows:
+        if merged and merged[-1]["level_type"] == row["level_type"] and row["price_low"] <= merged[-1]["price_high"]:
+            prev = merged[-1]
+            prev["price_low"] = min(prev["price_low"], row["price_low"])
+            prev["price_high"] = max(prev["price_high"], row["price_high"])
+            prev["reference_price"] = round((prev["price_low"]+prev["price_high"])/2, 5)
+            prev["strength_score"] = max(prev["strength_score"], row["strength_score"])
+            prev["source_timeframes"] = sorted(set(prev["source_timeframes"]+row["source_timeframes"]),
+                                                  key=lambda tf: TIMEFRAMES.index(tf) if tf in TIMEFRAMES else 99)
+            prev["independent_evidence_count"] += row["independent_evidence_count"]
+            prev["zone_types"] = sorted(set(prev["zone_types"]+row["zone_types"]))
+            prev["tests"] = max([x for x in (prev.get("tests"), row.get("tests")) if isinstance(x, int)], default=None)
+        else:
+            merged.append(dict(row))
+    supports = sorted([x for x in merged if x["level_type"] == "SUPPORT"],
+                      key=lambda x: (-x["strength_score"], x["distance_from_reference"]))
+    resistances = sorted([x for x in merged if x["level_type"] == "RESISTANCE"],
+                         key=lambda x: (-x["strength_score"], x["distance_from_reference"]))
+    return {
+        "supports": supports,
+        "resistances": resistances,
+        "method": "MULTI_TF_OHLC_PIVOT_FVG_OB_PROXY_CONFLUENCE",
+        "limitations": ["No true order-book/hidden-liquidity visibility.",
+                        "Volume Profile unavailable without volume-at-price data.",
+                        "Strength score is evidence ranking, not probability."]
     }
 
 
@@ -2301,8 +2383,8 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
     buy_groups = zone_collections(sorted(buy_zones, key=lambda z: (z["distance"], -z["score"])), current_vol)
     sell_groups = zone_collections(sorted(sell_zones, key=lambda z: (z["distance"], -z["score"])), current_vol)
 
-    # Generate conditional analytical candidates, then retain only the single
-    # strongest candidate. A missing/weak setup remains NO_TRADE / WAIT.
+    # Legacy execution plans are retained as a compact near-price summary only.
+    # The complete research candidate map below is the authoritative discovery list.
     buy_candidates = sorted(
         [z for z in buy_zones if z.get("distance_atr") is not None
          and z["distance_atr"] <= MAX_PLAN_DISTANCE_ATR],
@@ -2359,6 +2441,13 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
 
     result = {
         "engine": ENGINE_NAME, "version": VERSION, "symbol": SYMBOL,
+        "release_notes": [
+            "Separate conviction ranking from nearest-first watchlist ordering.",
+            "Expose explicit opportunity lifecycle states: waiting, touched, confirmed, or validity review.",
+            "Add consolidated multi-timeframe OHLC-derived support/resistance map with overlap merging.",
+            "Expose entry precision limitations; no false exact institutional tick claim.",
+            "Keep all structurally detected research zones in watchlists regardless of distance; execution remains separately gated."
+        ],
         "decision": decision, "current_price": round(current, 5),
         "price_source": "LIVE_QUOTE" if quote_valid else "LAST_15MIN_CANDLE_CLOSE_NOT_LIVE",
         "price_basis_note": ("السعر المباشر المستخدم للتحليل." if quote_valid else
@@ -2382,9 +2471,11 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
         "liquidity": liquidity,
         "reversal_zones": {
             "buy": buy_groups, "sell": sell_groups,
-            "all_buy_zones": sorted(buy_zones, key=lambda z: (-z["score"], z["distance"]))[:30],
-            "all_sell_zones": sorted(sell_zones, key=lambda z: (-z["score"], z["distance"]))[:30]
+            "all_buy_zones": sorted(buy_watch_zones, key=lambda z: (-z["score"], z["distance"])),
+            "all_sell_zones": sorted(sell_watch_zones, key=lambda z: (-z["score"], z["distance"]))
         },
+        "support_resistance_map": build_support_resistance_map(
+            frames, current, per_tf, buy_watch_zones, sell_watch_zones),
         "scenario_ladder": build_scenario_ladder(current, liquidity, buy_zones, sell_zones, per_tf, path),
         "research_candidate_map": discovery_map,
         "structure_conflicts": [tf for tf, item in per_tf.items()
@@ -2488,9 +2579,9 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
     """
     full = _analyze_market_full(frames, quality, live_quote, now, news_events)
     allowed = (
-        "engine", "version", "symbol", "current_price", "price_source",
+        "engine", "version", "symbol", "release_notes", "current_price", "price_source",
         "price_basis_note", "market", "timeframe_analysis", "market_history",
-        "market_structure", "liquidity", "scenario_ladder",
+        "market_structure", "liquidity", "scenario_ladder", "support_resistance_map",
         "structure_conflicts", "screening_summary", "price_path",
         "data_integrity", "data_validation", "risk_notice",
         "market_scenarios", "market_conditions", "scenario_lead",
@@ -3794,11 +3885,19 @@ def sanitize_candidate_map(cmap: dict, current: float, per_tf: Dict[str, dict]) 
                     "zone_timeframes": c.get("zone_timeframes")} for c in items if not c.get("entry_valid")]
         strong = [c for c in valid if c.get("is_strong_entry_candidate")]
         rockets = [c for c in valid if c.get("is_rocket_candidate")]
-        nearest = min(valid, key=lambda c: float(c.get("distance_atr") or 999)) if valid else None
+        nearest_first = sorted(valid, key=lambda c: (float(c.get("distance_atr") if c.get("distance_atr") is not None else 999),
+                                                        -strength(c), -float(c.get("zone_score") or 0)))
+        nearest = nearest_first[0] if nearest_first else None
+        state_counts = {}
+        for candidate in valid:
+            state = candidate.get("opportunity_state", "UNCLASSIFIED")
+            state_counts[state] = state_counts.get(state, 0) + 1
         out[key] = {
             "best_research_candidate": valid[0] if valid else None,
             "nearest_candidate": nearest,
             "ranked_candidates": valid,
+            "nearest_first_candidates": nearest_first,
+            "opportunity_state_counts": state_counts,
             "strong_candidates": strong,
             "rocket_candidates": rockets,
             "candidate_count": len(valid),
@@ -4011,9 +4110,9 @@ def health():
         "max_candles_per_timeframe": MAX_CANDLES,
         "minimum_complete_candles": MIN_COMPLETE_CANDLES,
         "preferred_complete_candles": PREFERRED_COMPLETE_CANDLES,
-        "configured_source_timezone": "UTC (enforced for all timeframes)",
+        "configured_source_timezone": os.getenv("SOURCE_TIMEZONE") or None,
         "source_timezones_by_timeframe": dict(DEFAULT_SOURCE_TIMEZONES),
-        "source_timezone_by_timeframe_config": None,
+        "source_timezone_by_timeframe_config": os.getenv("SOURCE_TIMEZONE_BY_TIMEFRAME") or None,
         "candle_timestamp_type": CANDLE_TIMESTAMP_TYPE,
         "live_quote_required": LIVE_QUOTE_REQUIRED,
         "live_quote_max_age_seconds": LIVE_QUOTE_MAX_AGE_SECONDS,
@@ -4024,7 +4123,7 @@ def health():
         "minimum_plan_zone_score": MIN_PLAN_ZONE_SCORE,
         "stop_buffer_atr": STOP_BUFFER_ATR, "near_source_atr": NEAR_SOURCE_ATR,
         "quiet_atr_ratio": QUIET_ATR_RATIO, "rocket_min_aligned_timeframes": ROCKET_MIN_ALIGNED_TFS,
-        "timestamp_policy": "epoch or timezone-offset timestamps accepted; naive timestamps require an explicit IANA timezone in payload or environment",
+        "timestamp_policy": "epoch or timezone-offset timestamps accepted; naive timestamps require a verified explicit IANA timezone in payload or environment; no timezone is assumed",
         "engine_health_monitor": "enabled",
         "partial_timeframe_policy": "15min reference required; other timeframes may be excluded with warnings",
         "plan_policy": "discovery_separate_from_execution; all_buy_sell_candidates; strength_first_ranking; conditional_analysis_only; no_auto_execution; standalone_market_scenarios",
