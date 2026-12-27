@@ -174,15 +174,23 @@ def unwrap_payload(payload: Any) -> Any:
     return candidate
 
 
+# All six Twelve Data XAU/USD candle frames are interpreted as UTC when
+# timestamps are naive. Explicit offsets in ISO timestamps remain authoritative.
 DEFAULT_SOURCE_TIMEZONES = {
     "15min": "UTC", "1h": "UTC", "4h": "UTC",
-    "1day": "Australia/Sydney", "1week": "Australia/Sydney",
-    "1month": "Australia/Sydney",
+    "1day": "UTC", "1week": "UTC", "1month": "UTC",
 }
 
 
 def find_source_timezone(payload: Any, timeframe: str,
                          timeframe_payload: Any = None) -> Optional[str]:
+    # User-confirmed source convention: every timeframe is UTC. Do not allow
+    # stale imported n8n/Vercel timezone overrides or payload metadata to
+    # reinterpret naive candle timestamps as exchange-local time.
+    if timeframe not in DEFAULT_SOURCE_TIMEZONES:
+        raise ValueError(f"unsupported_timeframe:{timeframe}")
+    return "UTC"
+
     tf_env = os.getenv("SOURCE_TIMEZONE_" + timeframe.upper(), "").strip()
     if tf_env:
         zone = tf_env
@@ -491,7 +499,7 @@ def data_quality_report(frames: Dict[str, List[dict]], errors: List[str],
                 "complete_count": len(candles),
                 "latest_datetime": latest["datetime"],
                 "latest_close": round(latest["close"], 5),
-                "timestamp_assumption": f"candle_{CANDLE_TIMESTAMP_TYPE}_time; explicit offset/epoch or configured IANA timezone required",
+                "timestamp_assumption": f"candle_{CANDLE_TIMESTAMP_TYPE}_time; naive timestamps interpreted as UTC; explicit offsets honored",
                 "future_seconds": round(max(0.0, future), 1),
                 "age_after_candle_close_seconds": round(age_after_close, 1),
                 "freshness_status": freshness_status,
@@ -4003,12 +4011,9 @@ def health():
         "max_candles_per_timeframe": MAX_CANDLES,
         "minimum_complete_candles": MIN_COMPLETE_CANDLES,
         "preferred_complete_candles": PREFERRED_COMPLETE_CANDLES,
-        "configured_source_timezone": os.getenv("SOURCE_TIMEZONE") or None,
-        "source_timezones_by_timeframe": {
-            tf: os.getenv("SOURCE_TIMEZONE_" + tf.upper()) or None
-            for tf in TIMEFRAMES
-        },
-        "source_timezone_by_timeframe_config": os.getenv("SOURCE_TIMEZONE_BY_TIMEFRAME") or None,
+        "configured_source_timezone": "UTC (enforced for all timeframes)",
+        "source_timezones_by_timeframe": dict(DEFAULT_SOURCE_TIMEZONES),
+        "source_timezone_by_timeframe_config": None,
         "candle_timestamp_type": CANDLE_TIMESTAMP_TYPE,
         "live_quote_required": LIVE_QUOTE_REQUIRED,
         "live_quote_max_age_seconds": LIVE_QUOTE_MAX_AGE_SECONDS,
