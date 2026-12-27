@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "9.3.1"
+VERSION = "9.4.0"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -2444,6 +2444,8 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
     result = {
         "engine": ENGINE_NAME, "version": VERSION, "symbol": SYMBOL,
         "release_notes": [
+            "v9.4.0: expose all computed analysis sections through the public API; previously hidden fields are now returned.",
+            "v9.4.0: preserve full discovered-candidate details and rejection reasons; add complete BUY/SELL zone inventories and full scenario/liquidity reports.",
             "Separate conviction ranking from nearest-first watchlist ordering.",
             "Expose explicit opportunity lifecycle states: waiting, touched, confirmed, or validity review.",
             "Add consolidated multi-timeframe OHLC-derived support/resistance map with overlap merging.",
@@ -2567,6 +2569,30 @@ def _analyze_market_full(frames: Dict[str, List[dict]], quality: dict,
         result["scenario_lead"])
     result["clear_levels"] = build_clear_levels(frames, result)
     result["trade_desk"] = build_trade_desk(result)
+    # Full zone inventory: every detected multi-timeframe OHLC-derived zone,
+    # including wide/overlapping zones that must not be presented as precise entries.
+    rz = result.get("reversal_zones", {})
+    result["zone_inventory"] = {}
+    for side in ("buy", "sell"):
+        zones = list(rz.get("all_buy_zones" if side == "buy" else "all_sell_zones", []))
+        zones.sort(key=lambda z: (
+            float(z.get("distance_atr") if z.get("distance_atr") is not None else 999),
+            -float(z.get("score") or 0)))
+        result["zone_inventory"][side] = {
+            "count": len(zones),
+            "nearest_first": zones,
+            "strongest_first": sorted(zones, key=lambda z: (
+                -float(z.get("score") or 0),
+                float(z.get("distance_atr") if z.get("distance_atr") is not None else 999))),
+            "note": "مناطق مستنتجة من OHLC؛ المنطقة العريضة أو المتداخلة ليست سعر دخول دقيقًا."
+        }
+    result["report_sections"] = {
+        "market_structure": True, "liquidity": True, "hidden_points": True,
+        "bullish_and_bearish_scenarios": True, "all_detected_zones": True,
+        "ranked_buy_sell_candidates": True, "execution_gate_separate": True,
+        "market_profile_volume_profile": "UNAVAILABLE_WITHOUT_VOLUME_AT_PRICE",
+        "order_flow": "UNAVAILABLE_WITHOUT_TRADE_TAPE_OR_ORDER_BOOK"
+    }
     return result
 
 
@@ -2584,11 +2610,13 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
         "engine", "version", "symbol", "release_notes", "current_price", "price_source",
         "price_basis_note", "market", "timeframe_analysis", "market_history",
         "market_structure", "liquidity", "scenario_ladder", "support_resistance_map",
+        "reversal_zones", "entry_analysis", "clear_levels", "trade_desk",
         "structure_conflicts", "screening_summary", "price_path",
-        "data_integrity", "data_validation", "risk_notice",
+        "data_integrity", "data_validation", "risk_notice", "live_quote",
         "market_scenarios", "market_conditions", "scenario_lead",
         "hidden_points", "excluded_zones", "decision",
         "research_candidate_map", "entry_tiers", "scenario_playbook",
+        "zone_inventory", "report_sections",
         "method_availability", "wyckoff_price_action_events", "zone_detection_counts",
     )
     out = {key: full[key] for key in allowed if key in full}
@@ -2598,6 +2626,12 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
     out["excluded_output_fields"] = [
         "broker_order_payloads", "position_sizing", "automatic_execution",
     ]
+    out["report_texts"] = {
+        "telegram_summary": build_telegram_report_v79(full),
+        "all_entries_and_zones": build_full_entry_report(full),
+        "bullish_bearish_scenarios_and_liquidity": build_full_scenario_report(full),
+        "scenario_playbook": build_scenario_playbook_report(full.get("scenario_playbook", {})),
+    }
     return out
 
 
@@ -3881,10 +3915,16 @@ def sanitize_candidate_map(cmap: dict, current: float, per_tf: Dict[str, dict]) 
             -float(c.get("zone_score") or 0),
             float(c.get("distance_atr") or 999)
         ))
+        rejected = [c for c in items if not c.get("entry_valid")]
         invalid = [{"side": c.get("side"), "zone": c.get("entry_zone"),
                     "entry_reference": c.get("entry_price", c.get("entry_reference")),
                     "reason": c.get("entry_invalid_reason"),
-                    "zone_timeframes": c.get("zone_timeframes")} for c in items if not c.get("entry_valid")]
+                    "zone_timeframes": c.get("zone_timeframes")} for c in rejected]
+        # Keep every discovered record and its complete evidence in the research output.
+        # Invalid geometry/width remains explicitly invalid; it is not promoted to an entry.
+        all_discovered = sorted(items, key=lambda c: (
+            float(c.get("distance_atr") if c.get("distance_atr") is not None else 999),
+            -strength(c), -float(c.get("zone_score") or 0)))
         strong = [c for c in valid if c.get("is_strong_entry_candidate")]
         rockets = [c for c in valid if c.get("is_rocket_candidate")]
         nearest_first = sorted(valid, key=lambda c: (float(c.get("distance_atr") if c.get("distance_atr") is not None else 999),
@@ -3899,6 +3939,9 @@ def sanitize_candidate_map(cmap: dict, current: float, per_tf: Dict[str, dict]) 
             "nearest_candidate": nearest,
             "ranked_candidates": valid,
             "nearest_first_candidates": nearest_first,
+            "all_discovered_candidates": all_discovered,
+            "all_discovered_count": len(all_discovered),
+            "rejected_candidate_details": rejected,
             "opportunity_state_counts": state_counts,
             "strong_candidates": strong,
             "rocket_candidates": rockets,
@@ -4086,6 +4129,97 @@ def build_all_zones_report(result: dict) -> str:
     return "\n".join(lines)
 
 
+def build_full_entry_report(result: dict) -> str:
+    """Complete research inventory: all zones and candidates, not only near/strong picks."""
+    lines = [
+        f"{ENGINE_NAME} | {SYMBOL} | v{VERSION}",
+        f"السعر المرجعي: {fmt_price(result.get('current_price'))} | المصدر: {result.get('price_source')}",
+        "مهم: درجات القوة ترتيب أدلة وليست احتمالات نجاح. المناطق الواسعة/المرفوضة ليست أوامر دخول دقيقة."
+    ]
+    cmap = result.get("research_candidate_map", {})
+    inventory = result.get("zone_inventory", {})
+    for side, label in (("buy", "شراء"), ("sell", "بيع")):
+        lines.extend(["", f"========== فرص {label} =========="])
+        data = cmap.get(side, {})
+        all_items = data.get("all_discovered_candidates", [])
+        lines.append(f"كل المراجع المكتشفة: {len(all_items)} | الصالحة هندسيًا: {data.get('candidate_count', 0)} | المرفوضة: {data.get('invalid_candidate_count', 0)}")
+        lines.append("ترتيب الأقرب للسعر:")
+        by_distance = sorted(all_items, key=lambda c: (
+            float(c.get("distance_atr") if c.get("distance_atr") is not None else 999),
+            -float(c.get("setup_strength_score") or c.get("conviction_score") or 0)))
+        if not by_distance:
+            lines.append("- لا توجد مراجع مكتشفة في بيانات الفريمات الحالية.")
+        for i, c in enumerate(by_distance, 1):
+            z = c.get("entry_zone") or {}
+            lines.append(
+                f"{i}) {fmt_price(z.get('low'))}–{fmt_price(z.get('high'))} | مرجع {fmt_price(c.get('entry_reference'))}"
+                f" | بعد {c.get('distance_atr')} ATR | قوة {c.get('setup_strength_score', c.get('conviction_score'))}"
+                f" | {c.get('strength_grade', c.get('research_grade', 'غير مصنف'))}"
+                f" | صلاحية هندسية: {'نعم' if c.get('entry_valid') else 'لا'}"
+                f" | السبب: {c.get('entry_invalid_reason') or 'لا يوجد رفض هندسي'}"
+            )
+        lines.append("ترتيب الأقوى إلى الأضعف:")
+        by_strength = sorted(all_items, key=lambda c: (
+            -float(c.get("setup_strength_score") or c.get("conviction_score") or 0),
+            float(c.get("distance_atr") if c.get("distance_atr") is not None else 999)))
+        for i, c in enumerate(by_strength, 1):
+            lines.append(
+                f"{i}) مرجع {fmt_price(c.get('entry_reference'))} | قوة {c.get('setup_strength_score', c.get('conviction_score'))}"
+                f" | تقييم المنطقة {c.get('zone_score')} | بعد {c.get('distance_atr')} ATR"
+                f" | حالة: {c.get('opportunity_state', 'غير محددة')}"
+            )
+        zones = inventory.get(side, {}).get("nearest_first", [])
+        lines.append(f"كل مناطق العرض/الطلب المستنتجة: {len(zones)}")
+        for i, z in enumerate(zones, 1):
+            lines.append(
+                f"منطقة {i}: {fmt_price(z.get('low'))}–{fmt_price(z.get('high'))}"
+                f" | القوة {z.get('score')} | البعد {z.get('distance_atr')} ATR"
+                f" | الفريمات {','.join(z.get('timeframes', []))}"
+                f" | المصدر {','.join(z.get('zone_types', z.get('sources', [])) if isinstance(z.get('zone_types', z.get('sources', [])), list) else [str(z.get('zone_types', z.get('sources')))])}"
+            )
+    return "\n".join(lines)
+
+
+def build_full_scenario_report(result: dict) -> str:
+    scenarios = result.get("market_scenarios", {})
+    lines = [f"السيناريوهات المستقلة | {SYMBOL} | السعر المرجعي {fmt_price(result.get('current_price'))}"]
+    for key, label, pool_key in (("bullish", "السيناريو الصاعد", "nearby_buy_side_liquidity"),
+                                 ("bearish", "السيناريو الهابط", "nearby_sell_side_liquidity")):
+        item = scenarios.get(key, {})
+        lines.extend(["", f"========== {label} =========="])
+        lines.append("القراءة: " + str(item.get("reading", "غير متاحة")))
+        lines.append("شرط التفعيل: " + str(item.get("activation", "غير محدد")))
+        route = item.get("route_in_order", [])
+        lines.append("المسار بالترتيب: " + (" ← ".join(
+            fmt_price(x.get("price")) if isinstance(x, dict) and x.get("price") is not None else str(x)
+            for x in route) if route else "غير متاح"))
+        lines.append("مناطق التفاعل المحتملة:")
+        for z in item.get("potential_reaction_zones", []):
+            lines.append(f"- {fmt_price(z.get('low'))}–{fmt_price(z.get('high'))} | {z.get('type', z.get('reason', 'منطقة'))} | {z.get('timeframe', 'فريم غير محدد')}")
+        lines.append("السيولة المستهدفة داخل السيناريو:")
+        for x in item.get(pool_key, []):
+            lines.append(f"- {fmt_price(x.get('price'))} | {x.get('type')} | {x.get('timeframe')} | {x.get('reaction_watch', '')}")
+        lines.append("مستوى الإبطال: " + str(item.get("invalidation", "غير محدد")))
+    lines.extend(["", "========== خريطة السيولة الكاملة =========="])
+    for title, key in (("Buy-side liquidity فوق السعر", "buy_side_liquidity"),
+                       ("Sell-side liquidity تحت السعر", "sell_side_liquidity")):
+        lines.append(title + ":")
+        pools = result.get("liquidity", {}).get(key, [])
+        if not pools:
+            lines.append("- لا توجد تجمعات مرصودة.")
+        for x in pools:
+            lines.append(f"- {fmt_price(x.get('price'))} | {x.get('type')} | {x.get('touches', 0)} لمسات | {x.get('status_relative_to_price')}")
+    hidden = result.get("hidden_points", {})
+    for title, key, pool_key in (("المستويات المخفية أعلى", "key_levels_above", "liquidity_pools_above"),
+                                 ("المستويات المخفية أسفل", "key_levels_below", "liquidity_pools_below")):
+        lines.append(title + ":")
+        for x in hidden.get(key, []):
+            lines.append(f"- {x.get('name')} {fmt_price(x.get('price'))} | {x.get('meaning_ar', '')}")
+        for x in hidden.get(pool_key, []):
+            lines.append(f"- {fmt_price(x.get('price'))} | {x.get('meaning_ar', '')} | {x.get('timeframe')}")
+    return "\n".join(lines)
+
+
 def split_report(text: str, limit: int = 3800) -> List[str]:
     parts, current = [], []
     size = 0
@@ -4128,7 +4262,7 @@ def health():
         "timestamp_policy": "epoch or timezone-offset timestamps accepted; naive timestamps require a verified explicit IANA timezone in payload or environment; no timezone is assumed",
         "engine_health_monitor": "enabled",
         "partial_timeframe_policy": "15min reference required; other timeframes may be excluded with warnings",
-        "plan_policy": "discovery_separate_from_execution; all_buy_sell_candidates; strength_first_ranking; conditional_analysis_only; no_auto_execution; standalone_market_scenarios",
+        "plan_policy": "full_zone_inventory_and_all_candidate_audit; discovery_separate_from_execution; all_buy_sell_candidates; strength_first_ranking; conditional_analysis_only; no_auto_execution; standalone_market_scenarios",
         "execution_quality_policy": {"minimum_actual_rr": MIN_EXECUTION_RR,
                                      "maximum_zone_extension_atr": MAX_ENTRY_EXTENSION_ATR,
                                      "grade_A_requires_actual_execution_readiness": True,
