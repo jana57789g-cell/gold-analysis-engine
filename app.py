@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "8.1.1"
+VERSION = "8.2.0"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -811,12 +811,6 @@ def build_zones(candles: List[dict], current: float, side: str, tf: str,
 
 
 def combine_zone_confluence(zones: List[dict]) -> List[dict]:
-    """Cluster duplicate/near-identical zones while preserving every source zone.
-
-    A match is made by meaningful interval overlap OR by ATR-scaled midpoint
-    proximity. The strongest source remains the representative zone; we do not
-    stretch its bounds to cover unrelated prices.
-    """
     ranked = sorted(zones, key=lambda z: (-z["score"], z["distance"]))
     kept = []
     for zone in ranked:
@@ -824,13 +818,7 @@ def combine_zone_confluence(zones: List[dict]) -> List[dict]:
         for candidate in kept:
             overlap = min(zone["high"], candidate["high"]) - max(zone["low"], candidate["low"])
             smaller_width = min(zone["high"] - zone["low"], candidate["high"] - candidate["low"])
-            overlap_match = smaller_width > 0 and overlap / smaller_width >= 0.35
-            zone_atr = float(zone.get("source_atr") or 0.0)
-            candidate_atr = float(candidate.get("source_atr") or 0.0)
-            reference_atr = min(x for x in (zone_atr, candidate_atr) if x > 0) if zone_atr > 0 and candidate_atr > 0 else max(zone_atr, candidate_atr)
-            midpoint_tolerance = max(reference_atr * 0.20, abs(float(zone["mid"])) * 0.00001, 0.02)
-            proximity_match = abs(float(zone["mid"]) - float(candidate["mid"])) <= midpoint_tolerance
-            if overlap_match or proximity_match:
+            if smaller_width > 0 and overlap / smaller_width >= 0.35:
                 match = candidate
                 break
         if match:
@@ -1007,9 +995,10 @@ def select_targets(side: str, entry: float, risk: float, liquidity: dict,
     selected = []
     for price, source in candidates:
         distance = abs(price - entry)
-        if distance < max(risk * 1.35, volatility * 0.25):
+        # Forex swing targets need room; incidental nearby levels are not promoted to TP.
+        if distance < max(risk * 1.50, volatility * 0.65):
             continue
-        if selected and abs(price - selected[-1][0]) < max(volatility * 0.20, 1e-8):
+        if selected and abs(price - selected[-1][0]) < max(volatility * 0.40, 1e-8):
             continue
         selected.append((price, source))
         if len(selected) == 3:
@@ -1336,34 +1325,6 @@ def build_market_scenarios(current: float, price_path: dict, ladder: dict,
     # Include the first contextual zones independently from execution candidates.
     supply = [zone_item(z, "OVERHEAD_SUPPLY_OR_REACTION_AREA") for z in ladder.get("supply_zones_to_monitor", [])[:5]]
     demand = [zone_item(z, "UNDERLYING_DEMAND_OR_REACTION_AREA") for z in ladder.get("demand_zones_to_monitor", [])[:5]]
-
-    def strongest_nearby_driver(zones: List[dict], side: str) -> Optional[dict]:
-        # Keep the driver genuinely nearby; do not promote a distant zone merely
-        # because its raw score is high. Score is a ranking aid, not probability.
-        eligible = [z for z in zones if z.get("distance_atr") is not None
-                    and float(z.get("distance_atr")) <= 4.0]
-        if not eligible:
-            return None
-        chosen = max(eligible, key=lambda z: (
-            float(z.get("score") or 0) - 6.0 * float(z.get("distance_atr") or 0),
-            float(z.get("score") or 0),
-            -float(z.get("distance_atr") or 0)
-        ))
-        return {
-            "side": side,
-            "zone_low": chosen.get("low"), "zone_high": chosen.get("high"),
-            "reference_price": chosen.get("mid"),
-            "strength_score": chosen.get("score"),
-            "strength": chosen.get("strength"),
-            "distance_atr": chosen.get("distance_atr"),
-            "timeframes": chosen.get("timeframes", []),
-            "tests": chosen.get("tests"),
-            "meaning": "أقوى منطقة قريبة مرشحة للتأثير في السيناريو؛ لا تعتبر تفعيلًا قبل تأكيد حركة السعر."
-        }
-
-    bullish_driver = strongest_nearby_driver(demand, "BUY / DEMAND")
-    bearish_driver = strongest_nearby_driver(supply, "SELL / SUPPLY")
-
     def route(levels, zones, path_items):
         ordered = []
         for item in path_items or []:
@@ -1392,7 +1353,6 @@ def build_market_scenarios(current: float, price_path: dict, ladder: dict,
         "reference_is_live": data_integrity.get("price_reference", {}).get("is_live_quote", False),
         "bullish": {
             "activation": bull_path.get("trigger"),
-            "strongest_nearby_driver": bullish_driver,
             "route_in_order": route(bull_levels, supply, bull_path.get("possible_path", [])),
             "nearby_buy_side_liquidity": bull_levels,
             "potential_reaction_zones": supply,
@@ -1401,7 +1361,6 @@ def build_market_scenarios(current: float, price_path: dict, ladder: dict,
         },
         "bearish": {
             "activation": bear_path.get("trigger"),
-            "strongest_nearby_driver": bearish_driver,
             "route_in_order": route(bear_levels, demand, bear_path.get("possible_path", [])),
             "nearby_sell_side_liquidity": bear_levels,
             "potential_reaction_zones": demand,
@@ -1438,11 +1397,6 @@ def build_scenario_telegram_report(scenarios: dict) -> str:
         "🟢 السيناريو الصاعد",
         f"شرط التفعيل: {ar_trigger(scenarios.get('bullish', {}).get('activation'))}"
     ]
-    driver = scenarios.get("bullish", {}).get("strongest_nearby_driver")
-    if driver:
-        lines.append(f"أقوى منطقة قريبة داعمة للصعود: {fmt(driver.get('zone_low'))}–{fmt(driver.get('zone_high'))} | المرجع {fmt(driver.get('reference_price'))} | القوة {driver.get('strength_score')}/100 | البعد {driver.get('distance_atr')} ATR | الفريمات: {tf_names_ar(driver.get('timeframes', []))}")
-    else:
-        lines.append("أقوى منطقة قريبة داعمة للصعود: لا توجد منطقة طلب ضمن 4 ATR حاليًا.")
     for i, item in enumerate(scenarios.get("bullish", {}).get("route_in_order", [])[:8], 1):
         if "price" in item:
             lines.append(f"{i}) {fmt(item.get('price'))} | {item.get('type', 'مستوى سيولة')} | {item.get('reaction_watch', '')}")
@@ -1450,11 +1404,6 @@ def build_scenario_telegram_report(scenarios: dict) -> str:
             lines.append(f"{i}) منطقة {fmt(item.get('low'))}–{fmt(item.get('high'))} | {item.get('reaction_watch', '')}")
     lines.append(f"إبطال السيناريو: {scenarios.get('bullish', {}).get('invalidation') or 'غير متاح'}")
     lines.extend(["", "🔴 السيناريو الهابط", f"شرط التفعيل: {ar_trigger(scenarios.get('bearish', {}).get('activation'))}"])
-    driver = scenarios.get("bearish", {}).get("strongest_nearby_driver")
-    if driver:
-        lines.append(f"أقوى منطقة قريبة داعمة للهبوط: {fmt(driver.get('zone_low'))}–{fmt(driver.get('zone_high'))} | المرجع {fmt(driver.get('reference_price'))} | القوة {driver.get('strength_score')}/100 | البعد {driver.get('distance_atr')} ATR | الفريمات: {tf_names_ar(driver.get('timeframes', []))}")
-    else:
-        lines.append("أقوى منطقة قريبة داعمة للهبوط: لا توجد منطقة عرض ضمن 4 ATR حاليًا.")
     for i, item in enumerate(scenarios.get("bearish", {}).get("route_in_order", [])[:8], 1):
         if "price" in item:
             lines.append(f"{i}) {fmt(item.get('price'))} | {item.get('type', 'مستوى سيولة')} | {item.get('reaction_watch', '')}")
@@ -1484,7 +1433,6 @@ def build_screening_summary(current: float, volatility: float,
         "zones_meeting_current_plan_distance_and_score": len(both),
         "current_distance_filter_atr": MAX_PLAN_DISTANCE_ATR,
         "current_minimum_score": MIN_PLAN_ZONE_SCORE,
-        "zone_deduplication_policy": "same-side zones merge on >=35% overlap OR ATR-scaled midpoint proximity (20% of the smaller source ATR; minimum 0.02 price units); strongest source remains representative and all source_zones are retained",
         "nearest_buy_zone_distance_atr": min((z.get("distance_atr", 1e99) for z in buy_zones), default=None),
         "nearest_sell_zone_distance_atr": min((z.get("distance_atr", 1e99) for z in sell_zones), default=None),
         "explanation": (
@@ -1676,7 +1624,7 @@ def build_research_candidate(zone: dict, side: str, current: float,
         "limitations": [
             "لا توجد منطقة مضمونة أو مستحيلة الكسر.",
             "التقييم الفني ليس احتمال ربح.",
-            "الأهداف المبنية على R multiples نماذج حسابية وليست تجمعات سيولة مرصودة."
+            "الأهداف تُختار من مستويات سيولة/مناطق مقابلة مرصودة وبحد أدنى للمسافة؛ لا تُنشأ أهداف سعرية حسابية."
         ]
     }
 
@@ -2050,6 +1998,12 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
     result["entry_analysis"]["filters"]["legacy_best_plan_is_single_summary"] = True
     result["entry_analysis"]["filters"]["discovery_distance_unlimited"] = True
     result["entry_analysis"]["filters"]["discovery_rank"] = "setup_strength_score_desc"
+    result["entry_analysis"]["pending_orders"] = select_pending_reversal_orders(
+        result["research_candidate_map"], current, current_vol, quality["analysis_blocked"])
+    result["entry_analysis"]["pending_order_policy"] = (
+        "One strongest nearby BUY and one strongest nearby SELL are selected independently. "
+        "Near-duplicate areas are consolidated; one distinct backup may be shown below each."
+    )
     result["screening_summary"]["rejected_width_zone_count"] = rejected_width_zones
     result["market_scenarios"] = build_market_scenarios(
         current, path, result["scenario_ladder"], per_tf, liquidity, result["data_integrity"])
@@ -2476,6 +2430,94 @@ def build_entry_tiers(candidate_map: dict) -> dict:
         out["far_top"][key] = (near[MAX_NEAR_PER_SIDE:] + far)[:2]
     return out
 
+
+
+
+def select_pending_reversal_orders(candidate_map: dict, current: float,
+                                   volatility: float, data_blocked: bool = False) -> dict:
+    """Select one primary pending BUY and SELL reversal zone, plus one distinct backup."""
+    if volatility <= 0:
+        return {"buy": None, "sell": None, "policy": "NO_VALID_ATR"}
+
+    def rank(candidate: dict) -> float:
+        distance = float(candidate.get("distance_source_atr", candidate.get("distance_atr", 999)) or 999)
+        strength = float(candidate.get("setup_strength_score", 0) or 0)
+        confirmation = float((candidate.get("confirmation") or {}).get("confirmation_score", 0) or 0)
+        proximity = max(0.0, 1.0 - min(distance, MAX_PLAN_DISTANCE_ATR) / MAX_PLAN_DISTANCE_ATR)
+        # The closest viable reversal areas lead; strength and confirmation break ties.
+        return round(0.35 * strength + 10.0 * confirmation +
+                     55.0 * proximity, 3)
+
+    out = {}
+    for side in ("buy", "sell"):
+        candidates = []
+        for item in candidate_map.get(side, {}).get("ranked_candidates", []) or []:
+            distance = item.get("distance_source_atr", item.get("distance_atr"))
+            if distance is None or float(distance) > MAX_PLAN_DISTANCE_ATR:
+                continue
+            if float(item.get("zone_score", 0) or 0) < 60:
+                continue
+            if not item.get("entry_zone") or not item.get("targets"):
+                # A pending area can be monitored without fabricated targets,
+                # but it is not presented as a complete pending order.
+                continue
+            copy = dict(item)
+            copy["pending_selection_score"] = rank(item)
+            candidates.append(copy)
+        candidates.sort(key=lambda x: (
+            -x["pending_selection_score"],
+            float(x.get("distance_source_atr", 999)),
+            -float(x.get("zone_score", 0) or 0)
+        ))
+        if not candidates or data_blocked:
+            out[side] = None
+            continue
+
+        primary = candidates[0]
+        primary_zone = primary.get("entry_zone") or {}
+        primary_mid = float(primary.get("entry_reference") or
+                             (float(primary_zone.get("low", 0)) + float(primary_zone.get("high", 0))) / 2)
+        backup = None
+        merged_close_candidates = []
+        for other in candidates[1:]:
+            oz = other.get("entry_zone") or {}
+            other_mid = float(other.get("entry_reference") or
+                              (float(oz.get("low", 0)) + float(oz.get("high", 0))) / 2)
+            # Treat nearly identical price areas as one idea, not duplicate pending orders.
+            if abs(other_mid - primary_mid) <= max(2.0, volatility * 0.20):
+                merged_close_candidates.append({
+                    "low": oz.get("low"), "high": oz.get("high"),
+                    "timeframes": other.get("zone_timeframes", []),
+                    "score": other.get("zone_score")
+                })
+                continue
+            backup = other
+            break
+
+        primary["selection_role"] = "PRIMARY_PENDING_ORDER"
+        primary["selection_reason"] = (
+            "اختيرت بموازنة قوة المنطقة والتوافق والتأكيد والقرب من السعر؛ "
+            "ليست مجرد أقرب مستوى."
+        )
+        primary["near_duplicate_areas_merged"] = merged_close_candidates
+        if backup:
+            backup["selection_role"] = "SECONDARY_BACKUP_AREA"
+        out[side] = {
+            "primary": primary,
+            "backup": backup,
+            "candidate_count_within_plan_distance": len(candidates),
+            "selection_score": primary["pending_selection_score"],
+            "note": "منطقة معلقة تحليلية مش أمر تنفيذ تلقائي؛ يلزم احترام الإبطال وشروط التأكيد."
+        }
+
+    return {
+        **out,
+        "policy": (
+            "One primary pending BUY and one primary pending SELL within the plan-distance limit. "
+            "Candidates within 2.0 price units or 0.20 ATR of the primary are treated as duplicate nearby areas; "
+            "one distinct backup is retained. Ranking balances setup strength, confirmation and proximity."
+        )
+    }
 
 def build_scenario_lead(market: dict, path: dict, per_tf: Dict[str, dict],
                         liquidity: dict, conditions: dict) -> dict:
@@ -2919,38 +2961,10 @@ def build_scenario_playbook(current: float, per_tf: Dict[str, dict], liquidity: 
                 swing(("4h", "1day")))
 
     up_trigger, down_trigger = trigger(True), trigger(False)
-
-    def strongest_nearby_candidate(side: str) -> Optional[dict]:
-        eligible = []
-        for candidate in candidate_map.get(side, {}).get("ranked_candidates", []):
-            zone = candidate.get("entry_zone") or candidate.get("observed_zone") or {}
-            distance_atr = candidate.get("distance_source_atr", candidate.get("distance_atr"))
-            if zone.get("low") is None or zone.get("high") is None or distance_atr is None:
-                continue
-            distance_atr = float(distance_atr)
-            if distance_atr > 4.0:
-                continue
-            score = float(candidate.get("conviction_score", candidate.get("setup_strength_score", 0)) or 0)
-            eligible.append((score - 6.0 * distance_atr, score, -distance_atr, candidate, zone))
-        if not eligible:
-            return None
-        _, score, neg_distance, candidate, zone = max(eligible, key=lambda x: (x[0], x[1], x[2]))
-        return {
-            "side": side.upper(), "low": zone.get("low"), "high": zone.get("high"),
-            "reference_price": round((float(zone["low"]) + float(zone["high"])) / 2.0, 5),
-            "strength_score": round(score, 1), "grade": candidate.get("grade"),
-            "distance_atr": round(-neg_distance, 2),
-            "timeframes": candidate.get("zone_timeframes", []),
-            "execution_status": candidate.get("execution_status"),
-            "note": "أقوى مرشح قريب بحسب القوة والمسافة؛ لا يفعّل السيناريو دون تأكيد هيكلي وسلوك سعري."
-        }
-
     return {
         "current": round(current, 2), "lead": lead,
         "up": up_steps, "down": down_steps,
         "confirm_up": up_trigger, "confirm_down": down_trigger,
-        "strongest_nearby_bullish_driver": strongest_nearby_candidate("buy"),
-        "strongest_nearby_bearish_driver": strongest_nearby_candidate("sell"),
         "note": "سلم مستويات مستنتج من الشموع (سيولة + مناطق + قمم/قيعان + أرقام نفسية). الحركة بين المستويات مش مضمونة."
     }
 
@@ -2963,15 +2977,9 @@ def build_scenario_playbook_report(playbook: dict) -> str:
         lines.append("السبب: " + lead.get("reason_ar", ""))
     else:
         lines.append("الأرجح: محايد — استنى كسر واضح لأي اتجاه.")
-    for title, key, trig_key, word, driver_key, driver_label in (
-        ("📈 لو صعد", "up", "confirm_up", "فوق", "strongest_nearby_bullish_driver", "أقوى نقطة قريبة داعمة للصعود"),
-        ("📉 لو هبط", "down", "confirm_down", "تحت", "strongest_nearby_bearish_driver", "أقوى نقطة قريبة داعمة للهبوط")):
+    for title, key, trig_key, word in (("📈 لو صعد", "up", "confirm_up", "فوق"),
+                                       ("📉 لو هبط", "down", "confirm_down", "تحت")):
         lines.extend(["", title])
-        driver = playbook.get(driver_key)
-        if driver:
-            lines.append(f"{driver_label}: {fmt_price(driver.get('low'))}–{fmt_price(driver.get('high'))} | المرجع {fmt_price(driver.get('reference_price'))} | القوة {driver.get('strength_score')}/100 | البعد {driver.get('distance_atr')} ATR | الفريمات {tf_names_ar(driver.get('timeframes', []))}")
-        else:
-            lines.append(f"{driver_label}: لا توجد منطقة مناسبة ضمن 4 ATR حاليًا.")
         trig = playbook.get(trig_key)
         if trig:
             tf = f" ({TF_AR.get(trig['timeframe'], trig['timeframe'])})" if trig.get("timeframe") else ""
@@ -3191,6 +3199,10 @@ def _sanitize_public_result(value: Any, parent_key: str = "") -> Any:
         if parent_key == "entry_analysis":
             value = {k: v for k, v in value.items()
                      if k not in {"buy_plan", "sell_plan", "best_plan"}}
+        # Pending-order candidates are the explicit analytical deliverable;
+        # preserve their entry reference, invalidation and three observed targets.
+        if parent_key in {"primary", "backup"}:
+            return {k: _sanitize_public_result(v, k) for k, v in value.items()}
         if "side" in value and "entry_zone" in value and (
             "conviction_score" in value or "setup_strength_score" in value
         ):
@@ -3219,23 +3231,38 @@ def build_telegram_report(result: dict) -> str:
     if conditions.get("warnings"):
         lines.extend("⚠️ " + str(w) for w in conditions["warnings"][:8])
 
-    lines.extend(["", "════════════════════", "1) نتائج BUY / SELL والأدلة", "════════════════════"])
-    for side_key, title in (("buy", "🟢 BUY — المناطق الصاعدة/الطلب"),
-                            ("sell", "🔴 SELL — المناطق الهابطة/العرض")):
-        ranked = candidates.get(side_key, [])
-        lines.extend(["", title, f"عدد المرشحين: {len(ranked)}"])
-        if not ranked:
-            lines.append("لا توجد منطقة تشغيلية مرصودة من الفريمات 15د/1س/4س.")
-        for rank, candidate in enumerate(ranked, 1):
-            lines.extend(_candidate_evidence_lines(candidate, rank, float(current or 0)))
+    lines.extend(["", "════════════════════", "1) أقوى نقطتي دخول معلقتين — BUY / SELL", "════════════════════"])
+    pending = result.get("entry_analysis", {}).get("pending_orders", {})
+    for side_key, title in (("buy", "🟢 أمر شراء معلق — أقوى منطقة انعكاس قريبة"),
+                             ("sell", "🔴 أمر بيع معلق — أقوى منطقة انعكاس قريبة")):
+        selection = pending.get(side_key) or {}
+        lines.extend(["", title])
+        primary = selection.get("primary")
+        if not primary:
+            lines.append("لا توجد منطقة مستوفية لشروط الاختيار حاليًا — لا يتم اختراع نقطة دخول.")
+            continue
+        lines.extend(_candidate_evidence_lines(primary, 1, float(current or 0)))
+        lines.append(f"   سعر التعليق المرجعي: {fmt_price(primary.get('entry_reference'))} | وقف الإبطال: {fmt_price(primary.get('stop_loss_reference'))}")
+        targets = primary.get("targets", []) or []
+        if targets:
+            lines.append("   أهداف الصفقة: " + " | ".join(
+                f"{t.get('name')} {fmt_price(t.get('price'))} (RR {t.get('rr')})" for t in targets[:3]))
+        else:
+            lines.append("   لا يوجد هدف فني صالح؛ لا تُعرض الصفقة كخطة مكتملة.")
+        if primary.get("near_duplicate_areas_merged"):
+            lines.append("   تم جمع مناطق متقاربة/متداخلة في نفس الفكرة لتجنب تكرار نقاط الدخول.")
+        backup = selection.get("backup")
+        if backup:
+            bz = backup.get("entry_zone") or {}
+            lines.append(f"   المنطقة الاحتياطية التالية فقط: {fmt_price(bz.get('low'))}–{fmt_price(bz.get('high'))} | قوة {backup.get('zone_score')} | البعد {backup.get('distance_source_atr')} ATR")
 
     lines.extend(["", "════════════════════", "2) باقي النقاط والسيولة والمناطق المستبعدة", "════════════════════"])
-    all_zones = [(side, z) for side in ("buy", "sell") for z in candidates.get(side, [])]
+    all_zones = [(side, z) for side in ("buy", "sell") for z in candidates.get(side, [])[:2]]
     all_zones.sort(key=lambda pair: (
         -float(pair[1].get("conviction_score", pair[1].get("setup_strength_score", 0)) or 0),
         float(pair[1].get("distance_source_atr", 999) or 999)
     ))
-    lines.append(f"إجمالي المناطق التشغيلية المرصودة: {len(all_zones)}")
+    lines.append(f"أهم المناطق الإضافية فقط (بحد أقصى منطقتين لكل اتجاه): {len(all_zones)}")
     for rank, (side, candidate) in enumerate(all_zones, 1):
         zone = candidate.get("entry_zone") or candidate.get("observed_zone") or {}
         lines.append(
@@ -3313,12 +3340,6 @@ def build_telegram_report(result: dict) -> str:
     for key, title in (("bullish", "📈 السيناريو الصاعد"), ("bearish", "📉 السيناريو الهابط")):
         scenario = scenarios.get(key, {})
         lines.extend(["", title, "شرط التأكيد: " + str(scenario.get("activation") or "غير متاح")])
-        driver = scenario.get("strongest_nearby_driver")
-        driver_label = "أقوى نقطة قريبة داعمة للصعود" if key == "bullish" else "أقوى نقطة قريبة داعمة للهبوط"
-        if driver:
-            lines.append(f"{driver_label}: {fmt_price(driver.get('zone_low'))}–{fmt_price(driver.get('zone_high'))} | المرجع {fmt_price(driver.get('reference_price'))} | القوة {driver.get('strength_score')}/100 | البعد {driver.get('distance_atr')} ATR | الفريمات {tf_names_ar(driver.get('timeframes', []))}")
-        else:
-            lines.append(f"{driver_label}: لا توجد منطقة طلب/عرض مناسبة ضمن 4 ATR حاليًا.")
         route_items = scenario.get("route_in_order", [])
         if not route_items:
             lines.append("لا توجد مستويات مسار مرصودة كافية.")
