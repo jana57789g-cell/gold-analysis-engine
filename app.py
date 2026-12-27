@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "8.0.0"
+VERSION = "8.1.0"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -2859,94 +2859,149 @@ def _all_candidates(result: dict) -> Dict[str, List[dict]]:
     return out
 
 
+def _candidate_evidence_lines(candidate: dict, rank: int, current: float) -> List[str]:
+    """Render an observed market area without executable trade instructions."""
+    zone = candidate.get("entry_zone") or candidate.get("observed_zone") or {}
+    side = candidate.get("side")
+    direction = "منطقة طلب/اهتمام شرائي" if side == "BUY" else "منطقة عرض/اهتمام بيعي"
+    score = candidate.get("conviction_score", candidate.get("setup_strength_score", 0))
+    grade = candidate.get("grade", candidate.get("strength_grade", "غير مصنف"))
+    tfs = tf_names_ar(candidate.get("zone_timeframes", []))
+    distance = candidate.get("distance_source_atr")
+    distance_text = f" | البعد: {float(distance):.2f} ATR" if distance is not None else ""
+    lines = [
+        f"{rank}) {direction} | {grade} | تقييم الأدلة {score}/100",
+        f"   النطاق المرصود: {fmt_price(zone.get('low'))}–{fmt_price(zone.get('high'))} | الفريمات: {tfs or 'غير متاح'}{distance_text}"
+    ]
+    strengths = candidate.get("strengths", []) or candidate.get("conditions_met", [])
+    weaknesses = candidate.get("weaknesses", []) or candidate.get("conditions_missing", [])
+    if strengths:
+        lines.append("   الأدلة المؤيدة: " + "؛ ".join(str(x) for x in strengths[:3]))
+    if weaknesses:
+        lines.append("   الأدلة الناقصة/المعارضة: " + "؛ ".join(str(x) for x in weaknesses[:3]))
+    alignment = candidate.get("timeframe_alignment", {})
+    if alignment:
+        lines.append(
+            f"   توافق الفريمات: {alignment.get('aligned_timeframes', 0)}/"
+            f"{alignment.get('assessed_timeframes', 0)} | الفريمات المتعارضة: "
+            f"{tf_names_ar(alignment.get('contradictory_names', [])) or 'لا يوجد/غير متاح'}"
+        )
+    lines.append("   ملاحظة: النطاق رصد تحليلي من بيانات الشموع، وليس أمرًا أو توصية تنفيذ.")
+    return lines
+
+
+def _safe_public_candidate(candidate: dict) -> dict:
+    """Expose zone evidence only; strip executable price-plan fields from API output."""
+    out = dict(candidate)
+    zone = out.pop("entry_zone", None)
+    if zone is not None:
+        out["observed_zone"] = zone
+    for key in (
+        "entry_reference", "entry_reference_method", "stop_loss_reference", "targets",
+        "target_method", "first_target_rr", "risk_points", "stop_basis",
+        "execution_eligibility_checks", "execution_blockers", "execution_status",
+        "execution_ready", "playbook", "entry_label"
+    ):
+        out.pop(key, None)
+    out["status"] = "OBSERVATIONAL_MARKET_AREA_ONLY"
+    return out
+
+
+def _sanitize_public_result(value: Any, parent_key: str = "") -> Any:
+    """Recursively sanitize candidate maps while preserving raw analysis evidence."""
+    if isinstance(value, list):
+        return [_sanitize_public_result(item, parent_key) for item in value]
+    if isinstance(value, dict):
+        if parent_key == "entry_analysis":
+            value = {k: v for k, v in value.items()
+                     if k not in {"buy_plan", "sell_plan", "best_plan"}}
+        if "side" in value and "entry_zone" in value and (
+            "conviction_score" in value or "setup_strength_score" in value
+        ):
+            return _safe_public_candidate(value)
+        return {k: _sanitize_public_result(v, k) for k, v in value.items()}
+    return value
+
+
 def build_telegram_report(result: dict) -> str:
-    decision_labels = {
-        "DATA_INVALID": "توقف — بيانات غير صالحة", "WAIT_FOR_CONFIRMATION": "انتظار تأكيد",
-        "CONDITIONAL_SETUP_CONFIRMED": "إعداد تحليلي مكتمل — اختبار افتراضي فقط",
-        "WAIT_FOR_SETUP": "انتظار تكوّن الإعداد", "WAIT_FOR_PRICE": "انتظار وصول السعر للمنطقة",
-        "STRONG_OPPORTUNITIES_DETECTED_REVIEW_REQUIRED": "فيه نقط قوية — مراجعة مطلوبة",
-        "NO_TRADE": "مفيش فرصة مستوفية — NO TRADE"
-    }
+    """Three distinct sections: primary monitored areas, all other areas, scenarios."""
+    market = result.get("market", {})
+    quality = result.get("data_validation", {})
+    conditions = result.get("market_conditions", {})
+    current = result.get("current_price")
     direction_labels = {"BULLISH": "صاعد", "BEARISH": "هابط", "RANGE": "عرضي", "NEUTRAL": "محايد"}
-    market, cond, quality = result["market"], result.get("market_conditions", {}), result["data_validation"]
-    current = result["current_price"]
-    live = result.get("price_source") == "LIVE_QUOTE"
-    health = quality.get("engine_health", {})
-    cands = _all_candidates(result)
-    rockets = result.get("entry_tiers", {}).get("rocket", [])
+    candidates = _all_candidates(result)
+    all_items = [(side, c) for side in ("buy", "sell") for c in candidates.get(side, [])]
+    all_items.sort(key=lambda pair: (
+        -float(pair[1].get("conviction_score", pair[1].get("setup_strength_score", 0)) or 0),
+        float(pair[1].get("distance_source_atr", 999) or 999)
+    ))
+    primary_ids = set()
+    lines = [
+        f"📊 {ENGINE_NAME} | {SYMBOL} | v{VERSION}",
+        f"السعر المرجعي: {fmt_price(current)} ({'لحظي' if result.get('price_source') == 'LIVE_QUOTE' else 'آخر إغلاق 15د — ليس سعرًا لحظيًا'})",
+        f"الاتجاه العام: {direction_labels.get(market.get('directional_bias'), market.get('directional_bias', 'غير متاح'))} | "
+        f"توافق الفريمات: {market.get('timeframe_alignment_score', 'غير متاح')}",
+        f"سلامة البيانات: {quality.get('status', 'غير متاح')} | "
+        f"الفريمات الصالحة: {quality.get('engine_health', {}).get('usable_timeframes', 0)}/"
+        f"{quality.get('engine_health', {}).get('expected_timeframes', len(TIMEFRAMES))}"
+    ]
+    if quality.get("blockers"):
+        lines.append("⛔ موانع التحليل: " + "؛ ".join(quality["blockers"][:5]))
+    if conditions.get("warnings"):
+        lines.extend("⚠️ " + str(w) for w in conditions["warnings"][:5])
 
-    def assemble(max_a: int, max_b: int, show_excluded: int) -> str:
-        lines = [
-            f"📊 {ENGINE_NAME} | {SYMBOL} | v{VERSION}",
-            f"السعر: {fmt_price(current)} ({'لحظي' if live else 'آخر إغلاق 15د'})"
-            f" | الاتجاه: {direction_labels.get(market['directional_bias'], market['directional_bias'])}"
-            f" (توافق {market['timeframe_alignment_score']})",
-            f"القرار: {decision_labels.get(result.get('decision'), result.get('decision'))}"
-            f" | البيانات: {quality['status']} ({health.get('usable_timeframes', 0)}/{health.get('expected_timeframes', len(TIMEFRAMES))})"
-        ]
-        if quality.get("blockers"):
-            lines.append("⛔ " + "؛ ".join(quality["blockers"][:5]))
-        for w in cond.get("warnings", []):
-            if not live or "لحظي" not in w:
-                lines.append(w)
-        lines.extend(["", "🚀 جاهزة دلوقتي (انعكاس مؤكد بكل الشروط)"])
-        if rockets:
-            for i, c in enumerate(rockets, 1):
-                lines.extend(_full_block(c, i, current))
-        else:
-            lines.append("مفيش حاليًا — الشروط كلها لازم تتحقق مع بعض ومش بنخفّضها.")
-        for key, title in (("buy", "⭐ أقوى نقط الشراء"), ("sell", "⭐ أقوى نقط البيع")):
-            strong = [c for c in cands[key] if c.get("grade") in ("A+", "A") and c not in rockets]
-            lines.extend(["", title + " (أي مسافة — مستنية السعر)"])
-            if not strong:
-                lines.append("مفيش نقطة وصلت درجة A.")
-            for i, c in enumerate(strong[:max_a], 1):
-                lines.extend(_full_block(c, i, current))
-        if max_b:
-            mids = [c for k in ("buy", "sell") for c in cands[k] if c.get("grade") == "B"]
-            mids.sort(key=lambda x: -x.get("conviction_score", 0))
-            lines.extend(["", "🟡 متوسطة (B)"])
-            for c in mids[:max_b]:
-                lines.append(_one_liner(c, current))
-            if not mids:
-                lines.append("مفيش.")
-        weak = sum(1 for k in ("buy", "sell") for c in cands[k] if c.get("grade") == "C")
-        mids_n = sum(1 for k in ("buy", "sell") for c in cands[k] if c.get("grade") == "B")
-        lines.append(f"\n⚪ ضعيفة (C): {weak} | 🟡 B: {mids_n} — التفاصيل كاملة في التقرير الكامل.")
-        lead = result.get("scenario_lead", {})
-        lines.extend(["", "🧭 السيناريو: " + (f"{lead['lead_ar']} (ثقة {lead['confidence']})" if lead.get("lead") else "محايد")
-                      + " — الخريطة كاملة في تقرير السيناريو."])
-        liq = result.get("liquidity", {})
-        up, down = liq.get("nearest_active_above"), liq.get("nearest_active_below")
-        lines.append(f"💧 أقرب سيولة نشطة: فوق {fmt_price(up['price']) if up else 'مفيش'} | تحت {fmt_price(down['price']) if down else 'مفيش'}"
-                     f" | آخر سحب: {'تم رصد سحب حديث' if liq.get('recent_sweep') else 'مفيش'}")
-        hidden = result.get("hidden_points", {})
-        for label, lv_key, pool_key in (("🕵️ مخفية فوق", "key_levels_above", "liquidity_pools_above"),
-                                        ("🕵️ مخفية تحت", "key_levels_below", "liquidity_pools_below")):
-            parts = [f"{x['name']} {fmt_price(x['price'])}" for x in hidden.get(lv_key, [])[:2]]
-            parts += [f"{x['meaning_ar'].split(' —')[0]} {fmt_price(x['price'])} ({TF_AR.get(x['timeframe'], x['timeframe'])})"
-                      for x in hidden.get(pool_key, [])[:1]]
-            lines.append(f"{label}: " + (" | ".join(parts) if parts else "مفيش"))
-        ex = result.get("excluded_zones", {})
-        total_ex = ex.get("counts", {}).get("buy", 0) + ex.get("counts", {}).get("sell", 0)
-        lines.append(f"🚫 مناطق اتفحصت واتقفلت: {total_ex} (بسبب مذكور في التقرير الكامل)")
-        if show_excluded:
-            reasons = sorted(ex.get("by_reason", {}).items(), key=lambda kv: -kv[1])[:3]
-            lines.append("   الأسباب: " + "، ".join(f"{r} ({n})" for r, n in reasons))
-            notable = [x for x in sorted(ex.get("buy", []) + ex.get("sell", []), key=lambda x: x["distance_points"])
-                       if x["reason_code"] != "TOO_OLD"][:show_excluded]
-            for x in notable:
-                lines.append(f"- {_dir_word(x['side'])} {fmt_price(x['low'])}–{fmt_price(x['high'])} ({TF_AR.get(x['timeframe'], x['timeframe'])}): {x['reason_ar']}")
-        if result.get("structure_conflicts"):
-            lines.append("⚠️ تعارض هيكلي في: " + tf_names_ar(result["structure_conflicts"]))
-        lines.append("تنبيه: حكم المحرك ترتيب فني مش ضمان ولا احتمال ربح — بحث واختبار افتراضي.")
-        return "\n".join(lines)
+    # Section 1: one leading monitored area per direction, independent of scenarios.
+    lines.extend(["", "════════════════════", "1) المناطق الرئيسية المرصودة — BUY / SELL", "════════════════════"])
+    for side, title in (("buy", "🟢 الجانب الشرائي"), ("sell", "🔴 الجانب البيعي")):
+        ranked = candidates.get(side, [])
+        lines.extend(["", title])
+        if not ranked:
+            lines.append("لا توجد منطقة مرصودة مستوفية للبيانات الحالية.")
+            continue
+        chosen = ranked[0]
+        primary_ids.add(id(chosen))
+        lines.extend(_candidate_evidence_lines(chosen, 1, float(current or 0)))
 
-    for args in ((3, 3, 2), (3, 2, 1), (2, 2, 0), (2, 0, 0), (1, 0, 0)):
-        text = assemble(*args)
-        if len(text) <= 3900:
-            return text
-    return text
+    # Section 2: every remaining candidate, globally ranked by evidence score.
+    lines.extend(["", "════════════════════", "2) جميع المناطق والنقاط الأخرى — من الأقوى للأضعف", "════════════════════"])
+    others = [(side, c) for side, c in all_items if id(c) not in primary_ids]
+    if not others:
+        lines.append("لا توجد نقاط إضافية مرصودة.")
+    for rank, (side, candidate) in enumerate(others, 1):
+        lines.extend(_candidate_evidence_lines(candidate, rank, float(current or 0)))
+
+    # Section 3: scenario route map, deliberately separate from area ranking.
+    lines.extend(["", "════════════════════", "3) السيناريوهات — قسم مستقل", "════════════════════"])
+    scenarios = result.get("market_scenarios", {})
+    for key, title in (("bullish", "📈 السيناريو الصاعد"), ("bearish", "📉 السيناريو الهابط")):
+        scenario = scenarios.get(key, {})
+        lines.extend(["", title, "شرط التفعيل التحليلي: " + str(scenario.get("activation") or "غير متاح")])
+        route_items = scenario.get("route_in_order", [])
+        if not route_items:
+            lines.append("لا توجد مستويات مسار مرصودة كافية.")
+        for i, item in enumerate(route_items[:8], 1):
+            if "price" in item:
+                lines.append(f"{i}) {fmt_price(item.get('price'))} | {item.get('type', 'مستوى مرصود')} | {item.get('reaction_watch', '')}")
+            else:
+                lines.append(f"{i}) نطاق {fmt_price(item.get('low'))}–{fmt_price(item.get('high'))} | {item.get('reaction_watch', '')}")
+        lines.append("إبطال السيناريو: " + str(scenario.get("invalidation") or "غير متاح"))
+
+    liquidity = result.get("liquidity", {})
+    above = liquidity.get("nearest_active_above") or liquidity.get("nearest_above")
+    below = liquidity.get("nearest_active_below") or liquidity.get("nearest_below")
+    lines.extend([
+        "", "💧 خريطة السيولة",
+        f"أقرب تجمع أعلى السعر: {fmt_price(above.get('price')) if isinstance(above, dict) else 'غير متاح'}",
+        f"أقرب تجمع أسفل السعر: {fmt_price(below.get('price')) if isinstance(below, dict) else 'غير متاح'}",
+        f"آخر Sweep مرصود: {'نعم' if liquidity.get('recent_sweep') else 'لا/غير مرصود'}"
+    ])
+    hidden = result.get("hidden_points", {})
+    for label, key in (("مستويات مخفية أعلى", "key_levels_above"), ("مستويات مخفية أسفل", "key_levels_below")):
+        vals = hidden.get(key, [])
+        lines.append(label + ": " + (" | ".join(f"{x.get('name', 'مستوى')} {fmt_price(x.get('price'))}" for x in vals[:4]) if vals else "لا توجد بيانات"))
+    lines.append("تنبيه: درجات التقييم تقيس قوة الأدلة الفنية ولا تمثل احتمالات نجاح. كل المستويات استنتاجات من بيانات السوق وليست أوامر مؤسسية مرئية أو تعليمات تنفيذ.")
+    return "\n".join(lines)
 
 
 def split_report(text: str, limit: int = 3800) -> List[str]:
@@ -2964,28 +3019,26 @@ def split_report(text: str, limit: int = 3800) -> List[str]:
 
 
 def build_all_zones_report(result: dict) -> str:
-    current = result["current_price"]
-    cands = _all_candidates(result)
-    lines = ["📋 التقرير الكامل — كل المناطق والمستبعد", f"السعر: {fmt_price(current)}"]
-    for key, title in (("buy", "🟢 كل مناطق الشراء"), ("sell", "🔴 كل مناطق البيع")):
-        lines.extend(["", f"{title} ({len(cands[key])})"])
-        for i, c in enumerate(cands[key], 1):
-            zone = c.get("entry_zone", {})
-            tp1 = (c.get("targets") or [{}])[0]
+    """Complete observational zone inventory, with evidence and exclusions."""
+    current = result.get("current_price")
+    candidates = _all_candidates(result)
+    lines = ["📋 التقرير الكامل — سجل المناطق المرصودة", f"السعر المرجعي: {fmt_price(current)}"]
+    merged = [(side, c) for side in ("buy", "sell") for c in candidates.get(side, [])]
+    merged.sort(key=lambda pair: -float(pair[1].get("conviction_score", pair[1].get("setup_strength_score", 0)) or 0))
+    lines.extend(["", f"إجمالي المناطق: {len(merged)} | الترتيب: قوة الأدلة من الأعلى للأقل"])
+    for rank, (side, candidate) in enumerate(merged, 1):
+        lines.extend(_candidate_evidence_lines(candidate, rank, float(current or 0)))
+    excluded = result.get("excluded_zones", {})
+    for key, title in (("buy", "مناطق شرائية لم تجتز الفلاتر"), ("sell", "مناطق بيعية لم تجتز الفلاتر")):
+        items = excluded.get(key, [])
+        lines.extend(["", f"🚫 {title} ({excluded.get('counts', {}).get(key, len(items))})"])
+        for item in items[:20]:
             lines.append(
-                f"{i}) {c.get('grade')} ({c.get('conviction_score')}) | {fmt_price(zone.get('low'))}–{fmt_price(zone.get('high'))}"
-                f" ({tf_names_ar(c.get('zone_timeframes'))}) | دخول {fmt_price(c.get('entry_reference'))}"
-                f" | وقف {fmt_price(c.get('stop_loss_reference'))} | هدف1 {fmt_price(tp1.get('price'))}"
-                f" | RR {c.get('first_target_rr')}{'' if c.get('rr_reliable') else ' ⚠️'}"
-                + (f" | {'؛ '.join(c.get('weaknesses', [])[:2])}" if c.get("weaknesses") else ""))
-    ex = result.get("excluded_zones", {})
-    for key, title in (("buy", "🚫 شراء — مقفولة بسبب"), ("sell", "🚫 بيع — مقفولة بسبب")):
-        items = ex.get(key, [])
-        lines.extend(["", f"{title} ({ex.get('counts', {}).get(key, 0)}، أقرب {min(len(items), 15)})"])
-        for x in items[:15]:
-            lines.append(f"- {fmt_price(x['low'])}–{fmt_price(x['high'])} ({TF_AR.get(x['timeframe'], x['timeframe'])}):"
-                         f" {x['reason_ar']} | بعيدة {x['distance_points']:,.0f}")
-    lines.append("\nتنبيه: المقفولة اتفحصت وفيها سبب واضح؛ مفيش حاجة اتحذفت بصمت.")
+                f"- {fmt_price(item.get('low'))}–{fmt_price(item.get('high'))} "
+                f"({TF_AR.get(item.get('timeframe'), item.get('timeframe', 'غير معروف'))}): "
+                f"{item.get('reason_ar', 'سبب غير متاح')}"
+            )
+    lines.append("\nملاحظة: المناطق المستبعدة ظاهرة بسبب الاستبعاد، ولا تُعرض كفرص أو تعليمات تنفيذ.")
     return "\n".join(lines)
 
 
@@ -3044,10 +3097,11 @@ def analyze():
                                 news_events=extract_news_events(payload))
         result["telegram_report"] = build_telegram_report(result)
         if os.getenv("INCLUDE_LEGACY_REPORT", "").strip() in {"1", "true", "yes"}:
-            result["telegram_report_legacy"] = build_telegram_report_legacy(result)
+            result["telegram_report_legacy"] = result["telegram_report"]
         result["telegram_scenario_report"] = build_scenario_playbook_report(result["scenario_playbook"])
         result["telegram_all_zones_report"] = build_all_zones_report(result)
         result["telegram_all_zones_parts"] = split_report(result["telegram_all_zones_report"])
+        result = _sanitize_public_result(result)
         return jsonify(result), 200
     except Exception as exc:
         logger.exception("Unhandled analysis error")
