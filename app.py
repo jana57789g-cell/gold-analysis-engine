@@ -1,21 +1,23 @@
+"""XAU/USD Institutional Market Intelligence — research engine.
+
+This module preserves the original Flask/Vercel interface and candle validation
+pipeline while replacing the legacy signal/entry/target logic with descriptive,
+non-execution market research.
+"""
 import os
 import math
 import json
 import logging
-import hashlib
-import statistics
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Dict, List, Optional, Tuple
-
-# Vercel WSGI entrypoint: a module-level Flask instance named exactly `app`.
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "9.2.0"
-ENGINE_NAME = "Gold Analysis Engine"
+VERSION = "9.0.0-research"
+ENGINE_NAME = "XAU/USD Institutional Market Intelligence"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
 TF_SECONDS = {
@@ -35,10 +37,8 @@ if LIVE_QUOTE_MAX_AGE_SECONDS < 1:
 CANDLE_TIMESTAMP_TYPE = os.getenv("CANDLE_TIMESTAMP_TYPE", "open").strip().lower()
 if CANDLE_TIMESTAMP_TYPE not in {"open", "close"}:
     raise ValueError("CANDLE_TIMESTAMP_TYPE must be 'open' or 'close'")
-
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
-logger = logging.getLogger("gold_analysis_engine")
-
+logger = logging.getLogger("xau_market_intelligence")
 
 # ---------------------------------------------------------------------------
 # Safe input normalization
@@ -489,444 +489,520 @@ def data_quality_report(frames: Dict[str, List[dict]], errors: List[str],
         }
     }
 
-def _parse_news_item(item: Any) -> Optional[dict]:
-    title, raw = None, item
-    if isinstance(item, dict):
-        raw = item.get("time") or item.get("datetime") or item.get("timestamp")
-        title = item.get("title") or item.get("event")
-    try:
-        dt = parse_time(raw, "UTC")
-    except Exception:
+
+
+# ---------------------------------------------------------------------------
+# Research and market-intelligence modules (descriptive, not trade signals)
+# ---------------------------------------------------------------------------
+
+def _complete(candles: List[dict]) -> List[dict]:
+    return [c for c in candles if not c.get("is_incomplete", False)]
+
+
+def _median(values: List[float]) -> Optional[float]:
+    values = sorted(v for v in values if math.isfinite(v))
+    if not values:
         return None
-    return {"time": dt, "title": str(title) if title else "حدث اقتصادي"}
+    n = len(values)
+    mid = n // 2
+    return values[mid] if n % 2 else (values[mid - 1] + values[mid]) / 2.0
 
 
-def extract_news_events(payload: Any) -> List[dict]:
-    """News calendar is optional. Feed it from n8n as payload['news_events'] or
-    via env NEWS_EVENTS_UTC (comma-separated ISO datetimes)."""
-    items: List[Any] = []
-    env_raw = os.getenv("NEWS_EVENTS_UTC", "").strip()
-    if env_raw:
-        items.extend(x.strip() for x in env_raw.split(",") if x.strip())
-    candidate = payload
-    if isinstance(candidate, list) and candidate and isinstance(candidate[0], dict):
-        candidate = candidate[0].get("json", candidate[0])
-    if isinstance(candidate, dict) and isinstance(candidate.get("news_events"), list):
-        items.extend(candidate["news_events"])
-    out = []
-    for item in items:
-        parsed = _parse_news_item(item)
-        if parsed:
-            out.append(parsed)
-    return out
-
-def unwrap_payload_root(payload: Any) -> Any:
-    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
-        payload = payload[0]
-    if isinstance(payload, dict) and isinstance(payload.get("json"), dict):
-        payload = payload["json"]
-    return payload
-
-
-# ---------------------------------------------------------------------------
-# Research engine (XAU/USD). No entries, stops or targets are produced.
-# ---------------------------------------------------------------------------
-TF_WEIGHT = {"15min": 1, "1h": 2, "4h": 3, "1day": 4, "1week": 5, "1month": 6}
-HORIZON = 10          # candles used to measure a reaction
-RESPONSE_ATR = 1.5    # reaction size that counts as a response
-DISPLACEMENT_ATR = 1.5
-
-
-def atr(c: List[dict], i: int, period: int = 14) -> float:
-    """ATR using only candles up to index i."""
-    tr = [max(c[k]["high"] - c[k]["low"], abs(c[k]["high"] - c[k-1]["close"]),
-              abs(c[k]["low"] - c[k-1]["close"])) for k in range(max(1, i-period+1), i+1)]
-    return sum(tr) / len(tr) if tr else 0.0
-
-
-# ---- Market structure ------------------------------------------------------
-def structure(c: List[dict], n: int = 2) -> dict:
-    """Swings are usable only after n closed candles confirm them (no repaint)."""
-    hi = lo = None
-    trend, events, swings = "UNDEFINED", [], []
-    for i in range(2*n, len(c)):
-        p = i - n
-        win = c[p-n:i+1]
-        for kind, key, fn in (("H", "high", max), ("L", "low", min)):
-            if c[p][key] == fn(x[key] for x in win):
-                s = {"kind": kind, "price": c[p][key], "i": p, "known": i}
-                swings.append(s)
-                if kind == "H":
-                    hi = s
-                else:
-                    lo = s
-        for s, up in ((hi, True), (lo, False)):
-            if s and not s.get("broken") and (c[i]["close"] > s["price"] if up else c[i]["close"] < s["price"]):
-                s["broken"] = True
-                new = "BULLISH" if up else "BEARISH"
-                kind = "BOS" if trend in (new, "UNDEFINED") else "CHoCH"
-                body = abs(c[i]["close"] - c[i]["open"])
-                if kind == "CHoCH" and body >= DISPLACEMENT_ATR * atr(c, i-1):
-                    kind = "MSS"
-                events.append({"type": kind, "direction": new, "level": s["price"], "i": i, "time": c[i]["datetime"]})
-                trend = new
-    return {"trend": trend, "events": events, "swings": swings}
-
-
-# ---- Liquidity and traps ---------------------------------------------------
-def liquidity(c: List[dict], st: dict, tf: str) -> Tuple[List[dict], List[dict]]:
-    pools, traps = [], []
-    tol = 0.15 * atr(c, len(c)-1)
-    for s in st["swings"]:
-        up = s["kind"] == "H"
-        item = {"tf": tf, "side": "BUY_SIDE" if up else "SELL_SIDE", "price": s["price"],
-                "state": "UNTOUCHED", "i": s["i"], "time": c[s["i"]]["datetime"]}
-        for j in range(s["known"]+1, len(c)):
-            beyond = c[j]["high"] > s["price"] if up else c[j]["low"] < s["price"]
-            if not beyond:
-                continue
-            back = c[j]["close"] < s["price"] if up else c[j]["close"] > s["price"]
-            item.update(state="SWEPT" if back else "BROKEN", taken_i=j)
-            failed = back or any((x["close"] < s["price"]) if up else (x["close"] > s["price"]) for x in c[j+1:j+4])
-            if failed:
-                traps.append({"type": ("BULL_TRAP" if up else "BEAR_TRAP"), "tf": tf, "level": s["price"],
-                              "time": c[j]["datetime"], "evidence": "sweep_rejection" if back else "failed_breakout"})
-            break
-        pools.append(item)
-    for p in pools:
-        p["equal_count"] = sum(1 for q in pools if q["side"] == p["side"] and abs(q["price"]-p["price"]) <= tol)
-    return pools, traps
-
-
-# ---- Zones -----------------------------------------------------------------
-def test_zone(c: List[dict], side: str, low: float, high: float, start: int, a: float) -> dict:
-    """Replay a zone only with candles after it became known."""
-    buy = side == "BUY"
-    tests, j, dead = [], start + 1, None
-    while j < len(c):
-        x = c[j]
-        if not (x["low"] <= high and x["high"] >= low):
-            if (x["close"] < low) if buy else (x["close"] > high):
-                dead = x["datetime"]
-                break
-            j += 1
-            continue
-        edge = high if buy else low
-        mfe = mae = 0.0
-        speed, broken = None, False
-        for k in range(j, min(j+HORIZON, len(c))):
-            y = c[k]
-            mae = max(mae, (edge-y["low"] if buy else y["high"]-edge) / a)
-            if (y["close"] < low) if buy else (y["close"] > high):
-                broken, dead = True, y["datetime"]
-                break
-            if k > j:   # intrabar order of the touch candle is unknown
-                mfe = max(mfe, (y["high"]-edge if buy else edge-y["low"]) / a)
-                if speed is None and mfe >= RESPONSE_ATR:
-                    speed = k - j
-        complete = broken or speed is not None or j + HORIZON <= len(c)
-        tests.append({"time": x["datetime"], "mfe_atr": round(mfe, 2), "mae_atr": round(mae, 2),
-                      "bars_to_response": speed,
-                      "result": "STRONG" if speed is not None else ("FAILED" if broken else "WEAK") if complete else "OPEN"})
-        if broken:
-            break
-        j += 1
-        while j < len(c) and c[j]["low"] <= high and c[j]["high"] >= low:
-            if (c[j]["close"] < low) if buy else (c[j]["close"] > high):
-                break
-            j += 1
-    return {"tests": tests, "invalidated": dead}
-
-
-def find_zones(c: List[dict], tf: str, st: dict, pools: List[dict]) -> List[dict]:
-    zones, used = [], set()
-    for i in range(15, len(c)):
-        a = atr(c, i-1)
-        x = c[i]
-        body = x["close"] - x["open"]
-        if not a or abs(body) < DISPLACEMENT_ATR * a:
-            continue
-        buy = body > 0
-        base = next((k for k in range(i-1, max(i-6, -1), -1)
-                     if (c[k]["close"] < c[k]["open"]) == buy), None)
-        if base is None or (base, buy) in used:
-            continue
-        used.add((base, buy))
-        low, high = c[base]["low"], c[base]["high"]
-        want = "BULLISH" if buy else "BEARISH"
-        brk = next((e for e in st["events"] if e["direction"] == want and i <= e["i"] <= i+2), None)
-        known = max(i, brk["i"] if brk else i)
-        ev = {"DISPLACEMENT": f"{abs(body)/a:.1f} ATR"}
-        if brk:
-            ev[brk["type"]] = f"كسر {brk['level']:.2f}"
-        if i+1 < len(c) and ((c[i+1]["low"] > c[i-1]["high"]) if buy else (c[i+1]["high"] < c[i-1]["low"])):
-            ev["FVG"] = "فجوة مصاحبة للحركة"
-            known = max(known, i+1)
-        sweep = next((p for p in pools if p["state"] == "SWEPT" and base-3 <= p.get("taken_i", -99) <= i
-                      and (p["side"] == "SELL_SIDE") == buy), None)
-        if sweep:
-            ev["LIQUIDITY_SWEEP"] = f"سحب {sweep['price']:.2f}"
-        cause = "SWEEP_REVERSAL" if sweep else "STRUCTURE_OB" if brk else "SUPPLY_DEMAND"
-        side = "BUY" if buy else "SELL"
-        r = test_zone(c, side, low, high, known, a)
-        # Placebo: same width, 2 ATR further away. Baseline for the zone's value.
-        shift = -2*a if buy else 2*a
-        placebo = test_zone(c, side, low+shift, high+shift, known, a)
-        zones.append({"side": side, "low": low, "high": high, "tf": tf, "cause": cause,
-                      "origin_time": c[base]["datetime"], "discovered_time": c[known]["datetime"],
-                      "evidence": ev, "strength_atr": abs(body)/a, "atr": a,
-                      "tests": r["tests"], "invalidated": r["invalidated"], "_placebo": placebo["tests"]})
-    return zones
-
-
-def first_test_stats(groups: List[list]) -> dict:
-    done = [t[0] for t in groups if t and t[0]["result"] != "OPEN"]
-    n = len(done)
-    return {"samples": n, "response_rate": round(sum(t["result"] == "STRONG" for t in done)/n, 2) if n else None,
-            "sufficient": n >= 20}
-
-
-def merge_zones(zones: List[dict]) -> List[dict]:
-    """Merge only same side AND same cause AND overlapping/adjacent bands."""
-    out: List[dict] = []
-    for z in sorted(zones, key=lambda z: (-TF_WEIGHT[z["tf"]], z["origin_time"])):
-        for m in out:
-            gap = 0.25 * min(z["atr"], m["atr"])
-            if (m["side"], m["cause"]) == (z["side"], z["cause"]) and z["low"] <= m["high"]+gap and z["high"] >= m["low"]-gap:
-                if z["tf"] != m["tf"] and z["tf"] not in m["confirming_tfs"]:
-                    m["confirming_tfs"].append(z["tf"])
-                m["sources"].append({k: z[k] for k in ("tf", "origin_time", "low", "high", "evidence")})
-                break
-        else:
-            key = f"{z['side']}|{z['tf']}|{z['origin_time']}|{z['cause']}"
-            out.append({**z, "id": "Z-" + hashlib.sha1(key.encode()).hexdigest()[:10], "confirming_tfs": [],
-                        "sources": [{k: z[k] for k in ("tf", "origin_time", "low", "high", "evidence")}]})
-    return out
-
-
-def finish_zone(z: dict, price: float, near_atr: float, trends: dict, history: dict, degraded: bool) -> dict:
-    tests = z["tests"]
-    strong = sum(t["result"] == "STRONG" for t in tests)
-    failed = sum(t["result"] == "FAILED" for t in tests)
-    want = "BULLISH" if z["side"] == "BUY" else "BEARISH"
-    aligned = [tf for tf, t in trends.items() if t == want]
-    against = [f"{tf}:{t}" for tf, t in trends.items() if t not in (want, "UNDEFINED")]
-    if failed:
-        against.append(f"اختبارات فاشلة: {failed}")
-    near = z["low"] - near_atr <= price <= z["high"] + near_atr
-    state = ("INVALIDATED" if z["invalidated"] else "CONSUMED" if len(tests) >= 3 else
-             "APPROACHING" if near else
-             ("HISTORICAL_STRONG_RESPONSE" if strong else "HISTORICAL_WEAK_RESPONSE") if tests and tests[-1]["result"] != "OPEN"
-             else "TESTED" if tests else "DISCOVERED")
-    stats = history.get((z["tf"], z["cause"]), {})
-    score = (20 * (("LIQUIDITY_SWEEP" in z["evidence"]) + TF_WEIGHT[z["tf"]]/6) / 2        # context
-             + 18 * any(k in z["evidence"] for k in ("BOS", "CHoCH", "MSS"))              # structure
-             + 14 * min(z["strength_atr"]/3, 1)                                          # origin move
-             + 14 * ((stats.get("response_rate") or 0) if stats.get("sufficient") else 0)  # statistics
-             + 12 * (strong/len(tests) if tests else 0)                                  # own reactions
-             + 10 * max(0, 1-len(tests)/3)                                               # freshness
-             + 8 * min(len(z["confirming_tfs"])/2, 1) + (0 if degraded else 4))
-    z.update(center=round((z["low"]+z["high"])/2, 2), state=state, test_count=len(tests),
-             consumption=min(len(tests)/3, 1), supporting=list(z["evidence"]) + [f"اتجاه {t}" for t in aligned],
-             opposing=against, evidence_score=round(score, 1), similar_history=stats,
-             primary=TF_WEIGHT[z["tf"]] >= 3 or bool(z["confirming_tfs"]),
-             position="BELOW" if z["high"] < price else "ABOVE" if z["low"] > price else "AT_PRICE",
-             conflicts=[])
-    z.pop("_placebo", None)
-    return z
-
-
-# ---- Quant, sessions, intermarket ------------------------------------------
-def quant(c: List[dict]) -> dict:
-    i = len(c)-1
-    closes = [x["close"] for x in c[-21:]]
-    path = sum(abs(b-a) for a, b in zip(closes, closes[1:]))
-    eff = abs(closes[-1]-closes[0])/path if path else 0
-    long_atr = atr(c, i, 100)
-    vol = atr(c, i)/long_atr if long_atr else 1
-    v_now = (c[i]["close"]-c[i-5]["close"])/5
-    v_prev = (c[i-5]["close"]-c[i-10]["close"])/5
-    return {"regime": "TRENDING" if eff >= 0.35 else "RANGING", "efficiency_ratio": round(eff, 2),
-            "volatility_ratio": round(vol, 2), "volatility_shift": vol > 1.5 or vol < 0.6,
-            "velocity": round(v_now, 2), "momentum_decay": v_now*v_prev > 0 and abs(v_now) < 0.6*abs(v_prev)}
-
-
-def sessions(c: List[dict]) -> dict:
-    """Fixed UTC windows (not DST adjusted)."""
-    out = {}
-    for name, a, b in (("ASIA", 0, 7), ("LONDON", 7, 12), ("OVERLAP", 12, 16), ("NEW_YORK", 16, 21)):
-        days: Dict[Any, list] = {}
-        for x in c:
-            d = datetime.fromtimestamp(x["_ts"], tz=timezone.utc)
-            if a <= d.hour < b:
-                days.setdefault(d.date(), []).append(x)
-        if days:
-            rng = [max(x["high"] for x in v)-min(x["low"] for x in v) for v in days.values()]
-            last = days[max(days)]
-            out[name] = {"date": str(max(days)), "high": max(x["high"] for x in last),
-                         "low": min(x["low"] for x in last), "average_range": round(sum(rng)/len(rng), 2),
-                         "days": len(days)}
-    return out
-
-
-def intermarket(gold: List[dict], data: Any) -> dict:
-    """payload['intermarket'] = {'DXY': [{'datetime': ISO, 'close': n}], ...} on 1h timestamps."""
-    out = {}
-    base = {int(x["_ts"]): x["close"] for x in gold}
-    for name, rows in (data.items() if isinstance(data, dict) else []):
-        try:
-            other = {int(parse_time(r["datetime"], "UTC").timestamp()): float(r["close"]) for r in rows}
-            ts = sorted(set(base) & set(other))
-            x = [base[b]/base[a]-1 for a, b in zip(ts, ts[1:])]
-            y = [other[b]/other[a]-1 for a, b in zip(ts, ts[1:])]
-            out[name] = {"correlation_50": round(statistics.correlation(x[-50:], y[-50:]), 2),
-                         "correlation_all": round(statistics.correlation(x, y), 2), "samples": len(x)}
-        except Exception:
-            out[name] = {"error": "unusable_series"}
-    return out
-
-
-# ---- Persistent memory -----------------------------------------------------
-def save_memory(zones: List[dict], price: float) -> dict:
-    url = os.getenv("DATABASE_URL", "").strip()
-    if not url:
-        return {"status": "NOT_PERSISTENT", "reason": "DATABASE_URL_not_set"}
-    try:
-        import psycopg
-        now = datetime.now(timezone.utc)
-        with psycopg.connect(url, connect_timeout=5) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS zones (id text PRIMARY KEY, first_seen timestamptz, "
-                       "price_at_discovery float8, discovery jsonb, latest jsonb, updated timestamptz)")
-            for z in zones:
-                doc = json.dumps(z, ensure_ascii=False, default=str)
-                db.execute("INSERT INTO zones VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (id) "
-                           "DO UPDATE SET latest=EXCLUDED.latest, updated=EXCLUDED.updated",
-                           (z["id"], now, price, doc, doc, now))
-        return {"status": "SAVED", "count": len(zones)}
-    except Exception:
-        logger.exception("memory save failed")
-        return {"status": "ERROR"}
-
-
-# ---- Orchestration ---------------------------------------------------------
-def analyze_market(frames: Dict[str, List[dict]], quality: dict, live_quote: dict,
-                   news_events: List[dict], payload: Any) -> dict:
-    quote = live_quote.get("price") if live_quote.get("valid") else None
-    price = float(quote) if quote else frames["15min"][-1]["close"]
-    usable = {tf: frames[tf] for tf in quality["available_timeframes"]}
-    degraded = quality["status"] != "VALID"
-    st, pools, traps, raw = {}, [], [], []
-    for tf, c in usable.items():
-        st[tf] = structure(c)
-        p, t = liquidity(c, st[tf], tf)
-        raw += find_zones(c, tf, st[tf], p)
-        pools += p
-        traps += t[-5:]
-    traps = sorted({(t["tf"], t["type"], t["level"], t["time"]): t for t in traps}.values(), key=lambda t: t["time"])
-    groups: Dict[tuple, list] = {}
-    for z in raw:
-        groups.setdefault((z["tf"], z["cause"]), []).append(z)
-    history = {k: {**first_test_stats([z["tests"] for z in v]),
-                   "baseline_response_rate": first_test_stats([z["_placebo"] for z in v])["response_rate"]}
-               for k, v in groups.items()}
-    trends = {tf: s["trend"] for tf, s in st.items()}
-    ref_tf = "1h" if "1h" in usable else next(iter(usable))
-    near_atr = atr(usable[ref_tf], len(usable[ref_tf])-1)
-    every = [finish_zone(z, price, near_atr, trends, history, degraded) for z in merge_zones(raw)]
-    live = [z for z in every if z["state"] not in ("INVALIDATED", "CONSUMED")]
-    for z in live:
-        for o in live:
-            if o["side"] != z["side"] and z["low"] <= o["high"] and z["high"] >= o["low"]:
-                lead = max((z, o), key=lambda q: TF_WEIGHT[q["tf"]])
-                z["conflicts"].append({"with": o["id"], "dominant_tf": lead["tf"]})
-    live.sort(key=lambda z: -z["evidence_score"])
-    reach = price * float(os.getenv("ZONE_DISPLAY_PCT", "10")) / 100
-    close_by = [z for z in live if z["low"] <= price + reach and z["high"] >= price - reach]
-    below = [z for z in close_by if z["side"] == "BUY" and z["position"] != "ABOVE"][:6]
-    above = [z for z in close_by if z["side"] == "SELL" and z["position"] != "BELOW"][:6]
-    open_pools = [p for p in pools if p["state"] == "UNTOUCHED"]
-    open_pools = list({(p["side"], round(p["price"], 2)): p
-                       for p in sorted(open_pools, key=lambda p: TF_WEIGHT[p["tf"]])}.values())
-    open_pools.sort(key=lambda p: abs(p["price"]-price))
-    ref = usable.get("4h") or usable[ref_tf]
-    hi, lo = max(x["high"] for x in ref[-100:]), min(x["low"] for x in ref[-100:])
-    for p in open_pools:
-        p["scope"] = "EXTERNAL" if p["price"] >= hi or p["price"] <= lo else "INTERNAL"
-    previous = {tf: {"high": usable[tf][-1]["high"], "low": usable[tf][-1]["low"]}
-                for tf in ("1day", "1week") if tf in usable}
-    now = datetime.now(timezone.utc)
-    news = [{"title": e["title"], "time": e["time"].isoformat()} for e in news_events
-            if -3600 <= (e["time"]-now).total_seconds() <= 86400]
-    scenarios = []
-    for z in below[:2] + above[:2]:
-        buy = z["side"] == "BUY"
-        scenarios.append({"zone_id": z["id"], "watch": f"وصول السعر إلى {z['low']:.2f}-{z['high']:.2f}",
-                          "confirm": f"سحب سيولة ثم CHoCH/MSS {'صاعد' if buy else 'هابط'} على 15min",
-                          "invalidate": f"إغلاق {z['tf']} {'تحت ' + format(z['low'], '.2f') if buy else 'فوق ' + format(z['high'], '.2f')}"})
+def _range_stats(candles: List[dict]) -> dict:
+    if not candles:
+        return {"median_range": None, "mean_range": None, "last_range": None,
+                "range_expansion": None, "median_body": None}
+    ranges = [max(0.0, c["high"] - c["low"]) for c in candles]
+    bodies = [abs(c["close"] - c["open"]) for c in candles]
+    med = _median(ranges)
+    last = ranges[-1]
     return {
-        "engine": ENGINE_NAME, "version": VERSION, "symbol": SYMBOL, "decision": "RESEARCH_ONLY",
-        "generated_at": now.isoformat(), "current_price": price, "data_validation": quality,
-        "structure": {tf: {"trend": s["trend"], "last_events": s["events"][-3:]} for tf, s in st.items()},
-        "zones_below": below, "zones_above": above, "all_zones": live,
-        "liquidity": {"untouched": open_pools[:20], "swept": [p for p in pools if p["state"] == "SWEPT"][-15:],
-                      "previous_levels": previous},
-        "traps": traps, "quant": {tf: quant(c) for tf, c in usable.items() if len(c) > 20},
-        "sessions": sessions(usable.get("15min", [])),
-        "intermarket": intermarket(usable.get("1h", []), payload.get("intermarket") if isinstance(payload, dict) else None),
-        "news": news, "scenarios": scenarios,
-        "memory": save_memory(every, price),
+        "median_range": round(med, 6) if med is not None else None,
+        "mean_range": round(sum(ranges) / len(ranges), 6),
+        "last_range": round(last, 6),
+        "range_expansion": round(last / med, 3) if med and med > 0 else None,
+        "median_body": round(_median(bodies), 6) if bodies else None
     }
 
 
-# ---- Report ----------------------------------------------------------------
-def zone_line(z: dict) -> str:
-    h = z["similar_history"]
-    stat = (f"{h['response_rate']:.0%} مقابل عشوائي {h['baseline_response_rate']:.0%} ({h['samples']})"
-            if h.get("sufficient") and h.get("baseline_response_rate") is not None else "العينة غير كافية")
-    return (f"• {z['low']:.2f}-{z['high']:.2f} | {z['tf']} | درجة {z['evidence_score']} | {z['state']}"
-            f"{' | تعارض' if z['conflicts'] else ''}\n  الأدلة: {', '.join(z['supporting'])}\n"
-            f"  ضدها: {', '.join(z['opposing']) or 'لا يوجد'}\n  تاريخيًا: {stat} | {z['id']}")
+def _swing_points(candles: List[dict], left: int = 3, right: int = 3) -> dict:
+    highs, lows = [], []
+    if len(candles) < left + right + 3:
+        return {"highs": highs, "lows": lows}
+    for i in range(left, len(candles) - right):
+        c = candles[i]
+        window = candles[i-left:i+right+1]
+        if c["high"] == max(x["high"] for x in window):
+            highs.append({"price": c["high"], "datetime": c["datetime"], "index": i})
+        if c["low"] == min(x["low"] for x in window):
+            lows.append({"price": c["low"], "datetime": c["datetime"], "index": i})
+    return {"highs": highs, "lows": lows}
 
 
-def build_reports(r: dict) -> Tuple[str, str, str]:
-    lines = ["XAU/USD — Institutional Market Intelligence", f"السعر: {r['current_price']:.2f}",
-             f"جودة البيانات: {r['data_validation']['status']}", "", "الهيكل:"]
-    lines += [f"• {tf}: {s['trend']}" + (f" ({s['last_events'][-1]['type']})" if s["last_events"] else "")
-              for tf, s in r["structure"].items()]
-    for title, key in (("مناطق بيع بحثية أعلى السعر", "zones_above"), ("مناطق شراء بحثية أسفل السعر", "zones_below")):
-        lines += ["", title + ":"] + ([zone_line(z) for z in r[key]] or ["لا توجد أدلة كافية"])
-    lines += ["", "أقرب سيولة غير مسحوبة:"] + [f"• {p['price']:.2f} {p['side']} {p['tf']} {p['scope']}"
-                                             for p in r["liquidity"]["untouched"][:6]]
-    lines += ["", "الفخاخ الأخيرة:"] + [f"• {t['type']} {t['level']:.2f} {t['tf']}" for t in r["traps"][-5:]]
-    lines += ["", "نظام السوق:"] + [f"• {tf}: {q['regime']} | تذبذب {q['volatility_ratio']}" for tf, q in r["quant"].items()]
-    lines += ["", "الأخبار: " + ("، ".join(n["title"] for n in r["news"]) or "لا توجد بيانات"),
-              "ترابط الأسواق: " + (json.dumps(r["intermarket"]) if r["intermarket"] else "لا توجد بيانات"),
-              f"ذاكرة المناطق: {r['memory']['status']}", "", "بحث فقط — ليست توصية تداول."]
-    scen = "\n".join(f"• {s['watch']}\n  التأكيد: {s['confirm']}\n  الإبطال: {s['invalidate']}" for s in r["scenarios"]) or "لا توجد سيناريوهات"
-    every = "\n".join(zone_line(z) for z in r["all_zones"]) or "لا توجد مناطق"
-    return "\n".join(lines), scen, every
+def _cluster_levels(points: List[dict], tolerance: float) -> List[dict]:
+    """Group nearby historical swing prices; no claim of visible resting orders."""
+    if not points:
+        return []
+    ordered = sorted(points, key=lambda p: p["price"])
+    groups = [[ordered[0]]]
+    for point in ordered[1:]:
+        center = sum(x["price"] for x in groups[-1]) / len(groups[-1])
+        if abs(point["price"] - center) <= tolerance:
+            groups[-1].append(point)
+        else:
+            groups.append([point])
+    result = []
+    for group in groups:
+        prices = [x["price"] for x in group]
+        result.append({
+            "price": round(sum(prices) / len(prices), 5),
+            "observations": len(group),
+            "first_seen": group[0]["datetime"],
+            "last_seen": group[-1]["datetime"],
+            "interpretation": "historical_swing_price_cluster_not_order_book_data"
+        })
+    return sorted(result, key=lambda x: (-x["observations"], x["price"]))
 
 
-def split_report(text: str, limit: int = 3800) -> List[str]:
-    parts, current = [], []
-    size = 0
-    for line in text.split("\n"):
-        if size + len(line) + 1 > limit and current:
-            parts.append("\n".join(current))
-            current, size = [], 0
-        current.append(line)
-        size += len(line) + 1
-    if current:
-        parts.append("\n".join(current))
-    return parts
+def _structure_state(candles: List[dict]) -> dict:
+    swings = _swing_points(candles)
+    highs, lows = swings["highs"], swings["lows"]
+    state = "INSUFFICIENT_SWING_HISTORY"
+    if len(highs) >= 2 and len(lows) >= 2:
+        hh = highs[-1]["price"] > highs[-2]["price"]
+        hl = lows[-1]["price"] > lows[-2]["price"]
+        lh = highs[-1]["price"] < highs[-2]["price"]
+        ll = lows[-1]["price"] < lows[-2]["price"]
+        if hh and hl:
+            state = "SEQUENCE_OF_HIGHER_SWINGS"
+        elif lh and ll:
+            state = "SEQUENCE_OF_LOWER_SWINGS"
+        elif hh and ll:
+            state = "EXPANDING_OR_TRANSITIONAL_STRUCTURE"
+        else:
+            state = "MIXED_OR_RANGE_STRUCTURE"
+    last = candles[-1] if candles else None
+    recent_high = max((x["price"] for x in highs[-5:]), default=None)
+    recent_low = min((x["price"] for x in lows[-5:]), default=None)
+    return {
+        "state": state,
+        "recent_swing_high": round(recent_high, 5) if recent_high is not None else None,
+        "recent_swing_low": round(recent_low, 5) if recent_low is not None else None,
+        "latest_close": round(last["close"], 5) if last else None,
+        "swing_high_count": len(highs),
+        "swing_low_count": len(lows),
+        "method_note": "Confirmed pivots use candles to the right; current-edge pivots are not assumed."
+    }
 
 
+def _rejection_observations(candles: List[dict], median_range: Optional[float]) -> List[dict]:
+    """Describe completed-candle rejection signatures without predicting outcomes."""
+    if not candles or not median_range or median_range <= 0:
+        return []
+    observations = []
+    for c in candles[-20:]:
+        span = c["high"] - c["low"]
+        if span <= 0:
+            continue
+        upper_wick = c["high"] - max(c["open"], c["close"])
+        lower_wick = min(c["open"], c["close"]) - c["low"]
+        body = abs(c["close"] - c["open"])
+        expansion = span / median_range
+        if expansion >= 1.5 and max(upper_wick, lower_wick) / span >= 0.45:
+            side = "UPPER_PRICE_REJECTION" if upper_wick > lower_wick else "LOWER_PRICE_REJECTION"
+            observations.append({
+                "datetime": c["datetime"], "type": side,
+                "range_vs_median": round(expansion, 3),
+                "wick_to_range": round(max(upper_wick, lower_wick) / span, 3),
+                "body_to_range": round(body / span, 3),
+                "interpretation": "single_candle_rejection_observation_not_confirmation"
+            })
+    return observations[-8:]
+
+
+def _timeframe_research(candles: List[dict], timeframe: str) -> dict:
+    candles = _complete(candles)
+    stats = _range_stats(candles)
+    structure = _structure_state(candles)
+    median_range = stats["median_range"]
+    tolerance = max((median_range or 0) * 0.35, 0.00001)
+    swings = _swing_points(candles)
+    all_points = swings["highs"] + swings["lows"]
+    high_clusters = _cluster_levels(swings["highs"], tolerance)
+    low_clusters = _cluster_levels(swings["lows"], tolerance)
+    return {
+        "timeframe": timeframe,
+        "observations": len(candles),
+        "latest_completed_candle": candles[-1]["datetime"] if candles else None,
+        "structure": structure,
+        "range_statistics": stats,
+        "historical_high_price_clusters": high_clusters[:8],
+        "historical_low_price_clusters": low_clusters[:8],
+        "rejection_observations": _rejection_observations(candles, median_range),
+        "volume_data": {
+            "available": bool(candles) and all(c.get("volume") is not None for c in candles[-20:]),
+            "source": "provided_candle_volume_only",
+            "warning": "Spot XAU/USD candle volume is source-specific and is not global centralized traded volume."
+        },
+        "microstructure_limitations": [
+            "No centralized spot-gold order book is available in this payload.",
+            "Liquidity clusters are inferred from historical swing repetition, not observed resting orders.",
+            "Institutional participation cannot be identified directly from OHLC candles."
+        ]
+    }
+
+
+def _cross_timeframe_context(per_tf: dict) -> dict:
+    states = {tf: data["structure"]["state"] for tf, data in per_tf.items()}
+    directional = [s for s in states.values()
+                   if s in {"SEQUENCE_OF_HIGHER_SWINGS", "SEQUENCE_OF_LOWER_SWINGS"}]
+    higher = directional.count("SEQUENCE_OF_HIGHER_SWINGS")
+    lower = directional.count("SEQUENCE_OF_LOWER_SWINGS")
+    if higher > lower:
+        summary = "MORE_TIMEFRAMES_SHOW_HIGHER_SWING_SEQUENCES"
+    elif lower > higher:
+        summary = "MORE_TIMEFRAMES_SHOW_LOWER_SWING_SEQUENCES"
+    elif directional:
+        summary = "MIXED_DIRECTIONAL_EVIDENCE"
+    else:
+        summary = "NO_CLEAR_DIRECTIONAL_ALIGNMENT"
+    return {
+        "summary": summary,
+        "timeframe_states": states,
+        "aligned_timeframe_count": max(higher, lower),
+        "interpretation": "Descriptive multi-timeframe context; not a trade direction."
+    }
+
+
+def _scenario_research(per_tf: dict, current_price: Optional[float]) -> dict:
+    scenarios = []
+    for tf in ("4h", "1day", "1week", "1month"):
+        data = per_tf.get(tf)
+        if not data:
+            continue
+        structure = data["structure"]
+        hi, lo = structure["recent_swing_high"], structure["recent_swing_low"]
+        if hi is not None:
+            scenarios.append({
+                "timeframe": tf, "reference_level": hi,
+                "condition_to_observe": "Observe whether price accepts above or rejects below this historical swing reference.",
+                "invalidation_observation": "A sustained move away from the reference makes the immediate interaction less relevant.",
+                "scenario_type": "UPPER_REFERENCE_INTERACTION"
+            })
+        if lo is not None:
+            scenarios.append({
+                "timeframe": tf, "reference_level": lo,
+                "condition_to_observe": "Observe whether price accepts below or rejects above this historical swing reference.",
+                "invalidation_observation": "A sustained move away from the reference makes the immediate interaction less relevant.",
+                "scenario_type": "LOWER_REFERENCE_INTERACTION"
+            })
+    return {
+        "current_reference_price": round(current_price, 5) if current_price is not None else None,
+        "observations": scenarios,
+        "policy": "Conditional research scenarios only; no forecasts, entries, stops, targets, or orders."
+    }
+
+
+
+def _detect_reversal_research_zones(candles: List[dict], timeframe: str,
+                                    current_price: Optional[float]) -> List[dict]:
+    """Find historical reaction candidates for research; never emits trade instructions."""
+    data = _complete(candles)
+    if len(data) < 20:
+        return []
+
+    ranges = [max(0.0, c["high"] - c["low"]) for c in data]
+    base_range = _median(ranges[-50:]) or 0.0
+    if base_range <= 0:
+        return []
+
+    swings = _swing_points(data, 3, 3)
+    candidates = []
+
+    def add_zone(low, high, origin_index, kind, evidence, raw_strength):
+        if high <= low or origin_index < 0 or origin_index >= len(data):
+            return
+        candidates.append({
+            "timeframe": timeframe,
+            "lower_bound": round(float(low), 5),
+            "upper_bound": round(float(high), 5),
+            "midpoint": round((float(low) + float(high)) / 2.0, 5),
+            "historical_origin_time": data[origin_index]["datetime"],
+            "classification": kind,
+            "evidence": list(dict.fromkeys(evidence)),
+            "research_strength_score": round(max(0.0, min(100.0, raw_strength)), 1),
+            "tests": 0,
+            "freshness": "UNTESTED_STATUS_NOT_ESTABLISHED",
+            "current_relation": (
+                "BELOW_REFERENCE_PRICE" if current_price is not None and high < current_price
+                else "ABOVE_REFERENCE_PRICE" if current_price is not None and low > current_price
+                else "OVERLAPS_REFERENCE_PRICE" if current_price is not None
+                else "REFERENCE_PRICE_UNAVAILABLE"
+            ),
+            "status_note": "Historical research candidate; not a confirmed reversal and not an order."
+        })
+
+    # Confirmed swing reactions: pivots are only known after right-side candles exist.
+    for p in swings["lows"][-20:]:
+        i = p["index"]
+        forward = data[i+1:min(i+5, len(data))]
+        if not forward:
+            continue
+        rebound = max(c["high"] for c in forward) - p["price"]
+        if rebound >= 1.25 * base_range:
+            candle = data[i]
+            add_zone(candle["low"], min(candle["open"], candle["close"]),
+                     i, "LOWER_PRICE_REACTION_CANDIDATE",
+                     ["confirmed_swing_low", "subsequent_upward_displacement"],
+                     45 + min(25, 10 * rebound / base_range))
+
+    for p in swings["highs"][-20:]:
+        i = p["index"]
+        forward = data[i+1:min(i+5, len(data))]
+        if not forward:
+            continue
+        decline = p["price"] - min(c["low"] for c in forward)
+        if decline >= 1.25 * base_range:
+            candle = data[i]
+            add_zone(max(candle["open"], candle["close"]), candle["high"],
+                     i, "UPPER_PRICE_REACTION_CANDIDATE",
+                     ["confirmed_swing_high", "subsequent_downward_displacement"],
+                     45 + min(25, 10 * decline / base_range))
+
+    # Displacement-origin candidates (OB-like context, not automatic OB validation).
+    for i in range(2, len(data) - 1):
+        c = data[i]
+        span = c["high"] - c["low"]
+        body = abs(c["close"] - c["open"])
+        if span < 1.7 * base_range or body / max(span, 1e-12) < 0.65:
+            continue
+        if c["close"] > c["open"] and data[i-1]["close"] < data[i-1]["open"]:
+            origin = data[i-1]
+            add_zone(origin["low"], origin["high"], i-1,
+                     "BULLISH_DISPLACEMENT_ORIGIN_CANDIDATE",
+                     ["opposing_origin_candle", "large_range_displacement", "strong_body"],
+                     50 + min(20, 8 * span / base_range))
+        elif c["close"] < c["open"] and data[i-1]["close"] > data[i-1]["open"]:
+            origin = data[i-1]
+            add_zone(origin["low"], origin["high"], i-1,
+                     "BEARISH_DISPLACEMENT_ORIGIN_CANDIDATE",
+                     ["opposing_origin_candle", "large_range_displacement", "strong_body"],
+                     50 + min(20, 8 * span / base_range))
+
+    # Three-candle imbalance candidates. A gap alone is weak evidence.
+    for i in range(2, len(data)):
+        left, right = data[i-2], data[i]
+        if right["low"] > left["high"]:
+            gap = right["low"] - left["high"]
+            if gap >= 0.15 * base_range:
+                add_zone(left["high"], right["low"], i-1,
+                         "UPWARD_IMBALANCE_CANDIDATE",
+                         ["three_candle_imbalance"], 35 + min(15, 10 * gap / base_range))
+        if right["high"] < left["low"]:
+            gap = left["low"] - right["high"]
+            if gap >= 0.15 * base_range:
+                add_zone(right["high"], left["low"], i-1,
+                         "DOWNWARD_IMBALANCE_CANDIDATE",
+                         ["three_candle_imbalance"], 35 + min(15, 10 * gap / base_range))
+
+    # Merge overlapping/near-identical candidates while retaining all evidence.
+    candidates.sort(key=lambda z: (z["lower_bound"], z["upper_bound"]))
+    merged = []
+    merge_tolerance = max(base_range * 0.12, 0.00001)
+    for zone in candidates:
+        match = None
+        for existing in reversed(merged[-12:]):
+            overlap = min(existing["upper_bound"], zone["upper_bound"]) - max(
+                existing["lower_bound"], zone["lower_bound"])
+            close = abs(existing["midpoint"] - zone["midpoint"]) <= merge_tolerance
+            if overlap >= 0 or close:
+                match = existing
+                break
+        if match is None:
+            merged.append(zone)
+        else:
+            match["lower_bound"] = round(min(match["lower_bound"], zone["lower_bound"]), 5)
+            match["upper_bound"] = round(max(match["upper_bound"], zone["upper_bound"]), 5)
+            match["midpoint"] = round((match["lower_bound"] + match["upper_bound"]) / 2, 5)
+            match["evidence"] = list(dict.fromkeys(match["evidence"] + zone["evidence"]))
+            match["research_strength_score"] = round(min(
+                100.0, max(match["research_strength_score"], zone["research_strength_score"])
+                + 3.0 * max(0, len(match["evidence"]) - 1)), 1)
+            match["classification"] = "MERGED_MULTI_EVIDENCE_RESEARCH_ZONE"
+            match["historical_origin_time"] = min(
+                match["historical_origin_time"], zone["historical_origin_time"])
+
+    merged.sort(key=lambda z: (-z["research_strength_score"], z["lower_bound"]))
+    return merged[:30]
+
+
+def _build_reversal_zone_map(frames: Dict[str, List[dict]],
+                             current_price: Optional[float]) -> dict:
+    zones = []
+    for tf in ("15min", "1h", "4h", "1day", "1week", "1month"):
+        if tf not in frames:
+            continue
+        zones.extend(_detect_reversal_research_zones(frames[tf], tf, current_price))
+    zones.sort(key=lambda z: (-z["research_strength_score"], z["timeframe"], z["lower_bound"]))
+    return {
+        "status": "RESEARCH_CANDIDATES_DETECTED" if zones else "INSUFFICIENT_EVIDENCE",
+        "total_candidates": len(zones),
+        "zones": zones,
+        "methodology": [
+            "Confirmed swing reactions",
+            "Displacement-origin candle candidates",
+            "Three-candle imbalance candidates",
+            "Overlap and near-duplicate consolidation",
+            "Evidence and timeframe provenance retained"
+        ],
+        "limitations": [
+            "A detected zone is a historical price-behavior candidate, not a guaranteed reversal.",
+            "The score is a heuristic evidence score, not a probability of success.",
+            "No order-book, institutional-flow, or hidden-order data is inferred as directly observed.",
+            "No entry, pending order, stop-loss, take-profit, or execution instruction is produced."
+        ]
+    }
+
+
+def analyze_market_research(frames: Dict[str, List[dict]], quality: dict,
+                            live_quote: dict, news_events: Optional[List[dict]] = None) -> dict:
+    per_tf = {}
+    for tf in TIMEFRAMES:
+        if len(frames.get(tf, [])) >= 5:
+            per_tf[tf] = _timeframe_research(frames[tf], tf)
+
+    primary = frames.get("15min", [])
+    current_price = live_quote.get("price") if live_quote.get("valid") else (
+        primary[-1]["close"] if primary else None
+    )
+    quote_source = "VALIDATED_LIVE_QUOTE" if live_quote.get("valid") else (
+        "LAST_COMPLETED_15MIN_CLOSE" if primary else "UNAVAILABLE"
+    )
+    return {
+        "engine": ENGINE_NAME,
+        "version": VERSION,
+        "symbol": SYMBOL,
+        "analysis_mode": "RESEARCH_ONLY",
+        "execution_enabled": False,
+        "current_reference": {
+            "price": round(current_price, 5) if current_price is not None else None,
+            "source": quote_source,
+            "live_quote": live_quote
+        },
+        "data_validation": quality,
+        "multi_timeframe_context": _cross_timeframe_context(per_tf),
+        "timeframe_research": per_tf,
+        "reversal_research": _build_reversal_zone_map(frames, current_price),
+        "liquidity_research": {
+            "method": "repeated_historical_swing_price_clusters",
+            "limitations": [
+                "This is not an order-book liquidity map.",
+                "No claim is made that resting stop orders or institutional orders are visible.",
+                "Cluster strength reflects repeated historical price observations only."
+            ],
+            "clusters_by_timeframe": {
+                tf: {
+                    "upper_price_clusters": data["historical_high_price_clusters"],
+                    "lower_price_clusters": data["historical_low_price_clusters"]
+                } for tf, data in per_tf.items()
+            }
+        },
+        "scenario_research": _scenario_research(per_tf, current_price),
+        "news_context": {
+            "provided_event_count": len(news_events or []),
+            "events": (news_events or [])[:30],
+            "status": "No external news retrieval is performed by this endpoint."
+        },
+        "market_relationships": {
+            "status": "NOT_PROVIDED",
+            "required_external_series": ["DXY", "US Treasury yields", "silver", "equity indices", "volatility measures"],
+            "policy": "No correlation or macro conclusion is fabricated when external series are absent."
+        },
+        "historical_validation": {
+            "status": "NOT_RUN",
+            "requirements": ["point-in-time data", "walk-forward evaluation", "out-of-sample testing",
+                            "spread and transaction-cost assumptions where available"],
+            "look_ahead_bias_policy": "Do not use future candles to classify a past observation."
+        },
+        "transparency": {
+            "evidence_is_descriptive": True,
+            "institutional_flow_directly_observed": False,
+            "hidden_orders_directly_observed": False,
+            "automatic_parameter_learning": False,
+            "no_trade_instruction": True
+        }
+    }
+
+
+def _research_report(result: dict) -> str:
+    lines = [
+        "XAU/USD | INSTITUTIONAL MARKET INTELLIGENCE",
+        f"Version: {VERSION}",
+        "MODE: RESEARCH ONLY — NO TRADE EXECUTION OR TRADE INSTRUCTIONS",
+        "",
+        "REFERENCE",
+        f"Price: {result['current_reference']['price']}",
+        f"Source: {result['current_reference']['source']}",
+        "",
+        "MULTI-TIMEFRAME CONTEXT",
+        result["multi_timeframe_context"]["summary"]
+    ]
+    reversal = result.get("reversal_research", {})
+    lines.extend(["", "REVERSAL RESEARCH ZONES",
+                  f"Candidates: {reversal.get('total_candidates', 0)}"])
+    for zone in reversal.get("zones", [])[:12]:
+        lines.append(
+            f"{zone['timeframe']} | {zone['classification']} | "
+            f"{zone['lower_bound']} - {zone['upper_bound']} | "
+            f"evidence score {zone['research_strength_score']}"
+        )
+    for tf, data in result["timeframe_research"].items():
+        lines.extend([
+            "", f"[{tf}]",
+            f"Structure: {data['structure']['state']}",
+            f"Latest candle: {data['latest_completed_candle']}",
+            f"Median range: {data['range_statistics']['median_range']}",
+            f"High clusters: {len(data['historical_high_price_clusters'])}",
+            f"Low clusters: {len(data['historical_low_price_clusters'])}",
+            f"Rejection observations: {len(data['rejection_observations'])}"
+        ])
+    lines.extend(["", "LIMITATIONS",
+                  "Swing clusters are inferred from candles, not observed order-book liquidity.",
+                  "No institutional orders, hidden orders, or global spot volume are directly visible.",
+                  "No entries, stops, targets, or pending orders are generated."])
+    return "\\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Flask API — same public routes and JSON request contract
+# ---------------------------------------------------------------------------
 
 @app.get("/")
 def health():
-    return jsonify({"status": "ok", "engine": ENGINE_NAME, "version": VERSION, "symbol": SYMBOL,
-                    "timeframes": TIMEFRAMES, "candle_timestamp_type": CANDLE_TIMESTAMP_TYPE,
-                    "memory_configured": bool(os.getenv("DATABASE_URL"))})
+    return jsonify({
+        "status": "ok", "engine": ENGINE_NAME, "version": VERSION,
+        "symbol": SYMBOL, "timeframes": TIMEFRAMES,
+        "max_candles_per_timeframe": MAX_CANDLES,
+        "minimum_complete_candles": MIN_COMPLETE_CANDLES,
+        "preferred_complete_candles": PREFERRED_COMPLETE_CANDLES,
+        "configured_source_timezone": os.getenv("SOURCE_TIMEZONE") or None,
+        "source_timezones_by_timeframe": {
+            tf: os.getenv("SOURCE_TIMEZONE_" + tf.upper()) or DEFAULT_SOURCE_TIMEZONES.get(tf)
+            for tf in TIMEFRAMES
+        },
+        "candle_timestamp_type": CANDLE_TIMESTAMP_TYPE,
+        "live_quote_required": LIVE_QUOTE_REQUIRED,
+        "live_quote_max_age_seconds": LIVE_QUOTE_MAX_AGE_SECONDS,
+        "api_routes": ["/", "/analyze"],
+        "analysis_modules": [
+            "multi_timeframe_structure", "historical_swing_clusters",
+            "statistical_range_regime", "price_rejection_observations",
+            "scenario_research", "data_integrity", "transparency"
+        ],
+        "execution_enabled": False,
+        "news_fetching": False,
+        "external_market_correlations": "requires_external_series_in_payload"
+    })
 
 
 @app.post("/analyze")
@@ -939,24 +1015,38 @@ def analyze():
         frames, errors, notes, diagnostics = normalize_payload(payload)
         quality = data_quality_report(frames, errors, notes, diagnostics)
         if quality["analysis_blocked"]:
-            response = {
+            return jsonify({
                 "engine": ENGINE_NAME, "version": VERSION,
+                "analysis_mode": "RESEARCH_ONLY",
                 "decision": "DATA_INVALID",
                 "data_validation": quality,
-                "message": "Analysis stopped because the candle data failed validation. Correct source timestamps/data and resend; the engine will not shift timestamps or invent candles."
-            }
-            return jsonify(response), 422
-        result = analyze_market(frames, quality, live_quote, extract_news_events(payload),
-                                unwrap_payload_root(payload))
-        report, scen, every = build_reports(result)
-        result["telegram_report"] = report
-        result["telegram_report_parts"] = split_report(report)
-        result["telegram_scenario_report"] = scen
-        result["telegram_all_zones_report"] = every
-        result["telegram_all_zones_parts"] = split_report(every)
+                "message": "Research stopped because primary candle data failed validation. No timestamps or candles were fabricated."
+            }), 422
+
+        # Only news items already present in the submitted payload are summarized.
+        raw_news = payload.get("news_events", []) if isinstance(payload, dict) else []
+        if not isinstance(raw_news, list):
+            raw_news = []
+        news_events = []
+        for item in raw_news[:30]:
+            if isinstance(item, dict):
+                news_events.append({
+                    "title": str(item.get("title", ""))[:300],
+                    "currency": str(item.get("currency", ""))[:20],
+                    "impact": str(item.get("impact", ""))[:40],
+                    "timestamp": str(item.get("timestamp", item.get("datetime", "")))[:80],
+                    "source": str(item.get("source", ""))[:120]
+                })
+
+        result = analyze_market_research(frames, quality, live_quote, news_events)
+        result["telegram_report"] = _research_report(result)
+        result["telegram_report_parts"] = [
+            result["telegram_report"][i:i+3500]
+            for i in range(0, len(result["telegram_report"]), 3500)
+        ]
         return jsonify(result), 200
     except Exception as exc:
-        logger.exception("Unhandled analysis error")
+        logger.exception("Unhandled research error")
         return jsonify({
             "engine": ENGINE_NAME, "version": VERSION,
             "error": "internal_analysis_error",
