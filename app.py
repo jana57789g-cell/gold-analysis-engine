@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "8.5.1"
+VERSION = "8.5.2"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -625,12 +625,15 @@ def pivots(candles: List[dict], left: int = 3, right: int = 3) -> Tuple[List[dic
 
 def structure_summary(candles: List[dict]) -> dict:
     highs, lows = pivots(candles)
+    volatility = atr(candles)
+    # Ignore negligible equal-high / equal-low noise when classifying HH/HL/LH/LL.
+    pivot_eps = max(volatility * 0.15, 1e-9) if volatility > 0 else 0.0
     rh, rl = highs[-3:], lows[-3:]
-    hh = len(rh) >= 2 and rh[-1]["price"] > rh[-2]["price"]
-    hl = len(rl) >= 2 and rl[-1]["price"] > rl[-2]["price"]
-    lh = len(rh) >= 2 and rh[-1]["price"] < rh[-2]["price"]
-    ll = len(rl) >= 2 and rl[-1]["price"] < rl[-2]["price"]
-    direction = "BULLISH" if hh and hl else "BEARISH" if lh and ll else "RANGE"
+    hh = len(rh) >= 2 and (rh[-1]["price"] - rh[-2]["price"]) > pivot_eps
+    hl = len(rl) >= 2 and (rl[-1]["price"] - rl[-2]["price"]) > pivot_eps
+    lh = len(rh) >= 2 and (rh[-2]["price"] - rh[-1]["price"]) > pivot_eps
+    ll = len(rl) >= 2 and (rl[-2]["price"] - rl[-1]["price"]) > pivot_eps
+    raw_direction = "BULLISH" if hh and hl else "BEARISH" if lh and ll else "RANGE"
     last_high = highs[-1] if highs else None
     last_low = lows[-1] if lows else None
     previous_close = candles[-2]["close"] if len(candles) >= 2 else None
@@ -641,11 +644,11 @@ def structure_summary(candles: List[dict]) -> dict:
                         previous_close >= last_low["price"] > close)
     bos = ("BULLISH_BOS" if crossed_up and not crossed_down else
            "BEARISH_BOS" if crossed_down and not crossed_up else None)
-    choch = ("BULLISH_CHOCH" if direction == "BEARISH" and bos == "BULLISH_BOS" else
-             "BEARISH_CHOCH" if direction == "BULLISH" and bos == "BEARISH_BOS" else None)
+    choch = ("BULLISH_CHOCH" if raw_direction == "BEARISH" and bos == "BULLISH_BOS" else
+             "BEARISH_CHOCH" if raw_direction == "BULLISH" and bos == "BEARISH_BOS" else None)
     # Distinguish a fresh break on the latest candle from a level that was
     # already broken earlier. This prevents a stale pivot from being mistaken
-    # for an intact barrier when price is already beyond it.
+    # for an intact barrier or keeping an invalidated trend vote alive.
     close_now = candles[-1]["close"] if candles else None
     high_price = last_high["price"] if last_high else None
     low_price = last_low["price"] if last_low else None
@@ -673,8 +676,35 @@ def structure_summary(candles: List[dict]) -> dict:
             first = next((j for j in range(last_low["index"] + 1, len(candles))
                           if candles[j]["close"] < low_price), None)
             low_break_age = len(candles) - 1 - first if first is not None else None
+    # Track persistent active structure breaks opposing the last confirmed pivot trend
+    # so direction never stays blindly BULLISH/BEARISH after price broke the swing.
+    active_break = None
+    active_break_direction = None
+    direction = raw_direction
+    if raw_direction == "BULLISH" and low_status == "BROKEN_BELOW":
+        active_break = "BEARISH_BREAK_ACTIVE"
+        active_break_direction = "BEARISH"
+        direction = "RANGE"
+    elif raw_direction == "BEARISH" and high_status == "BROKEN_ABOVE":
+        active_break = "BULLISH_BREAK_ACTIVE"
+        active_break_direction = "BULLISH"
+        direction = "RANGE"
+    elif raw_direction == "RANGE":
+        break_buf = volatility * 0.5 if volatility > 0 else 0.0
+        if (high_status == "BROKEN_ABOVE" and low_status != "BROKEN_BELOW"
+                and close_now is not None and high_price is not None
+                and close_now > high_price + break_buf):
+            active_break = "BULLISH_BREAK_ACTIVE"
+            active_break_direction = "BULLISH"
+        elif (low_status == "BROKEN_BELOW" and high_status != "BROKEN_ABOVE"
+                and close_now is not None and low_price is not None
+                and close_now < low_price - break_buf):
+            active_break = "BEARISH_BREAK_ACTIVE"
+            active_break_direction = "BEARISH"
     return {
-        "direction": direction, "bos": bos, "choch": choch,
+        "direction": direction, "raw_pivot_direction": raw_direction,
+        "active_break": active_break, "active_break_direction": active_break_direction,
+        "bos": bos, "choch": choch,
         "swing_high_status": high_status, "swing_low_status": low_status,
         "swing_high_break_age_candles": high_break_age,
         "swing_low_break_age_candles": low_break_age,
@@ -747,6 +777,7 @@ def liquidity_map(candles: List[dict], current: float, volatility: float, timefr
     above = sorted([x for x in live if x["price"] > current], key=lambda x: x["price"])
     below = sorted([x for x in live if x["price"] < current], key=lambda x: -x["price"])
     sweep = None
+    sweeps_by_side: Dict[str, Optional[dict]] = {"BUY_SIDE_SWEPT": None, "SELL_SIDE_SWEPT": None}
     n = len(candles)
     for i in range(n - 1, max(n - 6, -1), -1):
         c = candles[i]
@@ -759,16 +790,26 @@ def liquidity_map(candles: List[dict], current: float, volatility: float, timefr
         hit_l = [p["price"] for p in prior_l
                  if c["low"] < p["price"] and c["close"] > p["price"]
                  and all(prev["low"] >= p["price"] for prev in candles[p["index"] + 1:i])]
-        if hit_h or hit_l:
-            sweep = {"side": "BUY_SIDE_SWEPT" if hit_h else "SELL_SIDE_SWEPT",
-                     "level": round(max(hit_h) if hit_h else min(hit_l), 5),
-                     "candle_index": i, "bars_ago": n - 1 - i,
-                     "datetime": c["datetime"], "timeframe": timeframe, "source": "OHLC_SWEEP_PATTERN",
-                     "data_type": "INFERRED_FROM_WICK_AND_CLOSE_NOT_ORDER_BOOK"}
+        if hit_h and sweeps_by_side["BUY_SIDE_SWEPT"] is None:
+            sweeps_by_side["BUY_SIDE_SWEPT"] = {
+                "side": "BUY_SIDE_SWEPT", "level": round(max(hit_h), 5),
+                "candle_index": i, "bars_ago": n - 1 - i,
+                "datetime": c["datetime"], "timeframe": timeframe, "source": "OHLC_SWEEP_PATTERN",
+                "data_type": "INFERRED_FROM_WICK_AND_CLOSE_NOT_ORDER_BOOK"}
+        if hit_l and sweeps_by_side["SELL_SIDE_SWEPT"] is None:
+            sweeps_by_side["SELL_SIDE_SWEPT"] = {
+                "side": "SELL_SIDE_SWEPT", "level": round(min(hit_l), 5),
+                "candle_index": i, "bars_ago": n - 1 - i,
+                "datetime": c["datetime"], "timeframe": timeframe, "source": "OHLC_SWEEP_PATTERN",
+                "data_type": "INFERRED_FROM_WICK_AND_CLOSE_NOT_ORDER_BOOK"}
+        if sweep is None and (hit_h or hit_l):
+            sweep = sweeps_by_side["BUY_SIDE_SWEPT"] if hit_h else sweeps_by_side["SELL_SIDE_SWEPT"]
+        if sweeps_by_side["BUY_SIDE_SWEPT"] is not None and sweeps_by_side["SELL_SIDE_SWEPT"] is not None:
             break
     return {
         "buy_side_liquidity": buy_side, "sell_side_liquidity": sell_side,
         "equal_highs": eqh, "equal_lows": eql, "recent_sweep": sweep,
+        "recent_sweeps_by_side": sweeps_by_side,
         "nearest_above": above[0] if above else None,
         "nearest_below": below[0] if below else None,
         "nearest_active_buy_side": buy_side[0] if buy_side else None,
@@ -917,6 +958,15 @@ def build_zones(candles: List[dict], current: float, side: str, tf: str,
         if ev["rejection"] >= 0.55:
             anchors.append((min(base["open"], base["close"]) if buy else max(base["open"], base["close"]),
                             2, "REJECTION_BODY_EDGE"))
+        if ev["displacement"] and i not in ob_idx:
+            # Real observed proximal body edge and open of the confirmed pivot origin candle
+            # (lower weight so OB/sweep/FVG/flip confluence levels always take priority).
+            anchors.append((max(base["open"], base["close"]) if buy else min(base["open"], base["close"]),
+                            2, "ORIGIN_BODY_EDGE"))
+            anchors.append((base["open"], 1, "ORIGIN_OPEN"))
+        elif not anchors and qualified:
+            anchors.append((max(base["open"], base["close"]) if buy else min(base["open"], base["close"]),
+                            1, "ORIGIN_BODY_EDGE"))
         for p in (highs if buy else lows):  # recent prior opposite swing acting as flip level
             if i - STRUCTURE_FLIP_LOOKBACK <= p["index"] < i:
                 anchors.append((p["price"], 2, "STRUCTURE_FLIP_LEVEL"))
@@ -1057,7 +1107,7 @@ def confirmation_evidence(candles: List[dict], zone: dict, side: str,
     touched = bool(touch_offsets) or zone.get("zone_state") == "TESTING_NOW"
     bars_since_touch = (len(recent) - 1 - touch_offsets[-1]) if touch_offsets else (0 if touched else None)
     last = candles[-1]
-    reaction_window = recent[touch_offsets[-1]:] if touch_offsets else [last]
+    reaction_window = recent[touch_offsets[0]:] if touch_offsets else [last]
     # If price closed beyond the zone extreme AFTER touching it, prior wick rejection is invalidated.
     invalidated_after_touch = bool(touch_offsets) and any(
         (c["close"] < zone["low"] - volatility * 0.05) if buy else (c["close"] > zone["high"] + volatility * 0.05)
@@ -1079,15 +1129,16 @@ def confirmation_evidence(candles: List[dict], zone: dict, side: str,
         expected_bos = "BULLISH_BOS" if buy else "BEARISH_BOS"
         expected_choch = "BULLISH_CHOCH" if buy else "BEARISH_CHOCH"
         recent_structure = [(end, structure_summary(candles[:end]))
-                            for end in range(max(2, len(candles)-2), len(candles)+1)]
+                            for end in range(max(2, len(candles)-4), len(candles)+1)]
         bos_events = [(end, item) for end, item in recent_structure if item.get("bos") == expected_bos]
         choch_events = [(end, item) for end, item in recent_structure if item.get("choch") == expected_choch]
         bos_confirmed = bool(bos_events)
         choch_confirmed = bool(choch_events)
         event_matches = choch_events or bos_events
         recent_event_end, recent_event = event_matches[-1] if event_matches else (None, {})
-    sweep = liquidity.get("recent_sweep") or {}
     expected_sweep = "SELL_SIDE_SWEPT" if buy else "BUY_SIDE_SWEPT"
+    by_side = liquidity.get("recent_sweeps_by_side") or {}
+    sweep = by_side.get(expected_sweep) or liquidity.get("recent_sweep") or {}
     sweep_level = sweep.get("level")
     zone_band = max(zone["high"] - zone["low"], 0.0)
     near_tol = max(volatility * 2.0, zone_band)
@@ -1096,6 +1147,10 @@ def confirmation_evidence(candles: List[dict], zone: dict, side: str,
         (zone["low"] - near_tol) <= float(sweep_level) <= (zone["high"] + near_tol)
     )
     sweep_confirmed = bool(not invalidated_after_touch and sweep.get("side") == expected_sweep and sweep_near_zone)
+    # If liquidity was cleanly swept and structure broke in the opposite direction while
+    # the trend was transitioning through RANGE, treat that BOS as a reversal CHoCH shift.
+    if not choch_confirmed and sweep_confirmed and bos_confirmed and directional_bias != ("BULLISH" if buy else "BEARISH"):
+        choch_confirmed = True
     rejection_ok = rejection >= 0.55
     displacement_ok = disp >= 0.55
     bias_aligned = directional_bias == ("BULLISH" if buy else "BEARISH")
@@ -2143,7 +2198,7 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
     quote_valid = bool(live_quote and live_quote.get("valid"))
     current = live_quote["price"] if quote_valid else primary[-1]["close"]
     per_tf, votes = {}, {"BULLISH": 0, "BEARISH": 0, "RANGE": 0}
-    weights = {"1month": 5, "1week": 4, "1day": 3, "4h": 2, "1h": 1, "15min": 0}
+    weights = {"1month": 4, "1week": 3, "1day": 3, "4h": 3, "1h": 1, "15min": 1}
     weighted_votes = {"BULLISH": 0, "BEARISH": 0, "RANGE": 0}
     all_zones = {"BUY": [], "SELL": []}
     excluded_raw: List[dict] = []
@@ -2176,13 +2231,17 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
         }
         vote_dir = structure["direction"]
         vote_note = None
-        if CONTRADICTION_VOTES_FRESH_BREAK and per_tf[tf]["structure_consistency"]["contradiction"]:
-            if structure.get("bos") == "BEARISH_BOS" or structure.get("choch") == "BEARISH_CHOCH":
-                vote_dir = "BEARISH"
-            elif structure.get("bos") == "BULLISH_BOS" or structure.get("choch") == "BULLISH_CHOCH":
-                vote_dir = "BULLISH"
-            if vote_dir != structure["direction"]:
-                vote_note = "الفريم ده بيعدّي بتحول — الصوت اتحسب لاتجاه الكسر الجديد مش الاتجاه القديم"
+        if CONTRADICTION_VOTES_FRESH_BREAK:
+            if per_tf[tf]["structure_consistency"]["contradiction"]:
+                if structure.get("bos") == "BEARISH_BOS" or structure.get("choch") == "BEARISH_CHOCH":
+                    vote_dir = "BEARISH"
+                elif structure.get("bos") == "BULLISH_BOS" or structure.get("choch") == "BULLISH_CHOCH":
+                    vote_dir = "BULLISH"
+                if vote_dir != structure["direction"]:
+                    vote_note = "الفريم ده بيعدّي بتحول — الصوت اتحسب لاتجاه الكسر الجديد مش الاتجاه القديم"
+            elif structure.get("active_break_direction"):
+                vote_dir = structure["active_break_direction"]
+                vote_note = "الفريم كسر آخر قمة/قاع مؤكد ومكمل خلفه — الصوت اتحسب لاتجاه الكسر النشط"
         per_tf[tf]["vote_direction"] = vote_dir
         per_tf[tf]["vote_note"] = vote_note
         votes[vote_dir] += 1
@@ -2308,7 +2367,7 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
     discovery_map = build_candidate_map(
         current, current_vol, buy_watch_zones, sell_watch_zones,
         liquidity, primary, bias, per_tf, data_blocked, conditions, levels)
-    straddling = [x for x in excluded_raw if x.get("reason_code") == "WRONG_SIDE"
+    straddling = [x for x in excluded_raw if x.get("reason_code") in ("WIDTH_FILTER", "OUTSIDE_MONITOR_RANGE")
                   and x["low"] <= current <= x["high"]]
     arbitrate_candidates(discovery_map, current_vol, straddling, atr_1h, bias, data_blocked)
 
