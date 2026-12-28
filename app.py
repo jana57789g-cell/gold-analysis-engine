@@ -14,7 +14,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "9.0.0"
+VERSION = "9.2.0"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -704,7 +704,7 @@ def merge_zones(zones: List[dict]) -> List[dict]:
     return out
 
 
-def finish_zone(z: dict, price: float, trends: dict, history: dict, degraded: bool) -> dict:
+def finish_zone(z: dict, price: float, near_atr: float, trends: dict, history: dict, degraded: bool) -> dict:
     tests = z["tests"]
     strong = sum(t["result"] == "STRONG" for t in tests)
     failed = sum(t["result"] == "FAILED" for t in tests)
@@ -713,7 +713,7 @@ def finish_zone(z: dict, price: float, trends: dict, history: dict, degraded: bo
     against = [f"{tf}:{t}" for tf, t in trends.items() if t not in (want, "UNDEFINED")]
     if failed:
         against.append(f"اختبارات فاشلة: {failed}")
-    near = z["low"] - z["atr"] <= price <= z["high"] + z["atr"]
+    near = z["low"] - near_atr <= price <= z["high"] + near_atr
     state = ("INVALIDATED" if z["invalidated"] else "CONSUMED" if len(tests) >= 3 else
              "APPROACHING" if near else
              ("HISTORICAL_STRONG_RESPONSE" if strong else "HISTORICAL_WEAK_RESPONSE") if tests and tests[-1]["result"] != "OPEN"
@@ -811,9 +811,9 @@ def save_memory(zones: List[dict], price: float) -> dict:
 # ---- Orchestration ---------------------------------------------------------
 def analyze_market(frames: Dict[str, List[dict]], quality: dict, live_quote: dict,
                    news_events: List[dict], payload: Any) -> dict:
-    usable = {tf: frames[tf] for tf in quality["available_timeframes"]}
     quote = live_quote.get("price") if live_quote.get("valid") else None
-    price = float(quote) if quote else usable["15min"][-1]["close"]
+    price = float(quote) if quote else frames["15min"][-1]["close"]
+    usable = {tf: frames[tf] for tf in quality["available_timeframes"]}
     degraded = quality["status"] != "VALID"
     st, pools, traps, raw = {}, [], [], []
     for tf, c in usable.items():
@@ -822,6 +822,7 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict, live_quote: dic
         raw += find_zones(c, tf, st[tf], p)
         pools += p
         traps += t[-5:]
+    traps = sorted({(t["tf"], t["type"], t["level"], t["time"]): t for t in traps}.values(), key=lambda t: t["time"])
     groups: Dict[tuple, list] = {}
     for z in raw:
         groups.setdefault((z["tf"], z["cause"]), []).append(z)
@@ -829,7 +830,9 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict, live_quote: dic
                    "baseline_response_rate": first_test_stats([z["_placebo"] for z in v])["response_rate"]}
                for k, v in groups.items()}
     trends = {tf: s["trend"] for tf, s in st.items()}
-    every = [finish_zone(z, price, trends, history, degraded) for z in merge_zones(raw)]
+    ref_tf = "1h" if "1h" in usable else next(iter(usable))
+    near_atr = atr(usable[ref_tf], len(usable[ref_tf])-1)
+    every = [finish_zone(z, price, near_atr, trends, history, degraded) for z in merge_zones(raw)]
     live = [z for z in every if z["state"] not in ("INVALIDATED", "CONSUMED")]
     for z in live:
         for o in live:
@@ -837,11 +840,15 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict, live_quote: dic
                 lead = max((z, o), key=lambda q: TF_WEIGHT[q["tf"]])
                 z["conflicts"].append({"with": o["id"], "dominant_tf": lead["tf"]})
     live.sort(key=lambda z: -z["evidence_score"])
-    below = [z for z in live if z["side"] == "BUY" and z["position"] != "ABOVE"][:6]
-    above = [z for z in live if z["side"] == "SELL" and z["position"] != "BELOW"][:6]
+    reach = price * float(os.getenv("ZONE_DISPLAY_PCT", "10")) / 100
+    close_by = [z for z in live if z["low"] <= price + reach and z["high"] >= price - reach]
+    below = [z for z in close_by if z["side"] == "BUY" and z["position"] != "ABOVE"][:6]
+    above = [z for z in close_by if z["side"] == "SELL" and z["position"] != "BELOW"][:6]
     open_pools = [p for p in pools if p["state"] == "UNTOUCHED"]
+    open_pools = list({(p["side"], round(p["price"], 2)): p
+                       for p in sorted(open_pools, key=lambda p: TF_WEIGHT[p["tf"]])}.values())
     open_pools.sort(key=lambda p: abs(p["price"]-price))
-    ref = usable.get("4h") or usable["15min"]
+    ref = usable.get("4h") or usable[ref_tf]
     hi, lo = max(x["high"] for x in ref[-100:]), min(x["low"] for x in ref[-100:])
     for p in open_pools:
         p["scope"] = "EXTERNAL" if p["price"] >= hi or p["price"] <= lo else "INTERNAL"
@@ -864,7 +871,7 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict, live_quote: dic
         "liquidity": {"untouched": open_pools[:20], "swept": [p for p in pools if p["state"] == "SWEPT"][-15:],
                       "previous_levels": previous},
         "traps": traps, "quant": {tf: quant(c) for tf, c in usable.items() if len(c) > 20},
-        "sessions": sessions(usable["15min"]),
+        "sessions": sessions(usable.get("15min", [])),
         "intermarket": intermarket(usable.get("1h", []), payload.get("intermarket") if isinstance(payload, dict) else None),
         "news": news, "scenarios": scenarios,
         "memory": save_memory(every, price),
