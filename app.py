@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 __all__ = ["app"]
 
-VERSION = "9.1.0"
+VERSION = "9.2.0"
 ENGINE_NAME = "Gold Analysis Engine"
 SYMBOL = "XAU/USD"
 TIMEFRAMES = ["15min", "1h", "4h", "1day", "1week", "1month"]
@@ -70,17 +70,19 @@ MAX_NEAR_PER_SIDE = int(os.getenv("MAX_NEAR_PER_SIDE", "3"))
 ANOMALY_RANGE_MULT = float(os.getenv("ANOMALY_RANGE_MULT", "6"))     # last 15m candle vs median range of previous 50
 CONTRADICTION_VOTES_FRESH_BREAK = os.getenv("CONTRADICTION_VOTES_FRESH_BREAK", "1") == "1"
 
-# v9.1 quality, conflict resolution, and reversal-zone precision settings (all overridable by env)
-CONFLICT_GAP_ATR = float(os.getenv("CONFLICT_GAP_ATR", "1.0"))        # x ATR15m: BUY/SELL closer than this = conflict check
-CONFLICT_RESOLVE_MARGIN = float(os.getenv("CONFLICT_RESOLVE_MARGIN", "15.0"))  # decisive strength lead required to pick a winner
-DUPLICATE_GAP_ATR = float(os.getenv("DUPLICATE_GAP_ATR", "1.0"))      # x ATR1h: same side closer than this = one idea
-DUPLICATE_GAP_MIN = float(os.getenv("DUPLICATE_GAP_MIN", "10.0"))     # price units
-LEVEL_CLUSTER_ATR = float(os.getenv("LEVEL_CLUSTER_ATR", "0.5"))      # x ATR1h: one support/resistance level
+# v9.2 quality, conflict resolution, and reversal-ladder precision settings (all overridable by env)
+CONFLICT_GAP_ATR = float(os.getenv("CONFLICT_GAP_ATR", "0.75"))       # x ATR15m: tighter conflict window
+CONFLICT_RESOLVE_MARGIN = float(os.getenv("CONFLICT_RESOLVE_MARGIN", "12.0"))  # decisive strength lead required to pick a winner
+DUPLICATE_GAP_ATR = float(os.getenv("DUPLICATE_GAP_ATR", "0.55"))     # x ATR1h: allow distinct reversal levels $7-$12 apart
+DUPLICATE_GAP_MIN = float(os.getenv("DUPLICATE_GAP_MIN", "6.0"))      # price units
+LEVEL_CLUSTER_ATR = float(os.getenv("LEVEL_CLUSTER_ATR", "0.45"))     # x ATR1h: one support/resistance level
 MIN_TARGET_RR = float(os.getenv("MIN_TARGET_RR", "1.30"))             # qualification gate only, never moves a target
-MAX_PENDING_DISTANCE_ATR = float(os.getenv("MAX_PENDING_DISTANCE_ATR", "8.0"))  # x zone ATR
+MAX_PENDING_DISTANCE_ATR = float(os.getenv("MAX_PENDING_DISTANCE_ATR", "12.0"))  # x zone's OWN timeframe ATR
+MAX_MONITOR_SOURCE_ATR = float(os.getenv("MAX_MONITOR_SOURCE_ATR", "16.0"))      # monitor cap per zone's own timeframe ATR
 MAX_ZONE_AGE_CANDLES = int(os.getenv("MAX_ZONE_AGE_CANDLES", "100"))  # older zones are stale
 MAX_ZONE_TESTS = int(os.getenv("MAX_ZONE_TESTS", "1"))                # 2+ completed prior tests = drained liquidity zone
 MAX_ZONE_WIDTH_ATR = float(os.getenv("MAX_ZONE_WIDTH_ATR", "1.6"))    # tighter institutional precision band
+MAX_BROKEN_TOLERANCE_ATR = float(os.getenv("MAX_BROKEN_TOLERANCE_ATR", "0.15"))  # decisive close past edge required to break zone
 MIN_DISPLACEMENT_BODY_ATR = float(os.getenv("MIN_DISPLACEMENT_BODY_ATR", "1.15"))
 MIN_DISPLACEMENT_NET_ATR = float(os.getenv("MIN_DISPLACEMENT_NET_ATR", "1.75"))
 MIN_DEPARTURE_ATR = float(os.getenv("MIN_DEPARTURE_ATR", "0.5"))      # price must actually clear zone before counting a retest
@@ -90,17 +92,18 @@ MAX_HTF_POOLS = int(os.getenv("MAX_HTF_POOLS", "120"))
 STRONG_LEVEL_SCORE = int(os.getenv("STRONG_LEVEL_SCORE", "45"))       # lone 4h/1day pivot (35/40) is NOT automatically strong
 CONFIRMATION_LOOKBACK_BARS = int(os.getenv("CONFIRMATION_LOOKBACK_BARS", "8"))  # reaction window for touch -> sweep -> CHoCH/MSS
 REQUIRE_HTF_FOR_QUALIFIED = os.getenv("REQUIRE_HTF_FOR_QUALIFIED", "1") == "1"
-# v9.1 Pending Limit Reversal Mode (no live confirmation wait required)
+# v9.2 Pending Limit Reversal Mode (no live confirmation wait required)
 PENDING_LIMIT_MODE = os.getenv("PENDING_LIMIT_MODE", "1") == "1"
 DEFAULT_SPREAD_USD = float(os.getenv("DEFAULT_SPREAD_USD", "0.35"))
 DEFAULT_SLIPPAGE_USD = float(os.getenv("DEFAULT_SLIPPAGE_USD", "0.05"))
-ULTRA_MIN_SCORE = float(os.getenv("ULTRA_MIN_SCORE", "76.0"))
-HIGH_LIMIT_MIN_SCORE = float(os.getenv("HIGH_LIMIT_MIN_SCORE", "66.0"))
+ULTRA_MIN_SCORE = float(os.getenv("ULTRA_MIN_SCORE", "72.0"))
+HIGH_LIMIT_MIN_SCORE = float(os.getenv("HIGH_LIMIT_MIN_SCORE", "56.0"))
 ULTRA_MAX_ZONE_WIDTH_ATR = float(os.getenv("ULTRA_MAX_ZONE_WIDTH_ATR", "1.25"))
 ULTRA_MIN_NET_RR = float(os.getenv("ULTRA_MIN_NET_RR", "1.40"))
 ULTRA_MAX_NET_RR = float(os.getenv("ULTRA_MAX_NET_RR", "8.00"))
 ULTRA_REQUIRE_VIRGIN = os.getenv("ULTRA_REQUIRE_VIRGIN", "1") == "1"
 ULTRA_REQUIRE_HTF = os.getenv("ULTRA_REQUIRE_HTF", "1") == "1"
+MAX_LADDER_PER_SIDE = int(os.getenv("MAX_LADDER_PER_SIDE", "5"))
 HIGH_IMPACT_NEWS_WINDOW_MIN = int(os.getenv("HIGH_IMPACT_NEWS_WINDOW_MIN", "45"))
 MED_IMPACT_NEWS_WINDOW_MIN = int(os.getenv("MED_IMPACT_NEWS_WINDOW_MIN", "20"))
 STRIP_EXECUTION_FIELDS = os.getenv("STRIP_EXECUTION_FIELDS", "0").strip().lower() in {"1", "true", "yes"}
@@ -928,6 +931,11 @@ def dealing_range_info(frames: Dict[str, List[dict]], current: float) -> dict:
             recent = candles[-50:]
             top = max(c["high"] for c in recent)
             bottom = min(c["low"] for c in recent)
+        else:
+            # v9.2: keep the active impulse leg honest during live breakouts
+            recent_leg = candles[-20:]
+            top = max(top, current, max(c["high"] for c in recent_leg))
+            bottom = min(bottom, current, min(c["low"] for c in recent_leg))
         span = top - bottom
         if span <= 1e-6:
             continue
@@ -1128,8 +1136,26 @@ def build_zones(candles: List[dict], current: float, side: str, tf: str,
             reject("TOO_OLD", f"قديمة جدًا (أكتر من {MAX_ZONE_AGE_CANDLES} شمعة)", lo, hi, i)
             continue
         later = candles[i + 1:]
-        if any((x["close"] < lo - volatility * 0.05) if buy else (x["close"] > hi + volatility * 0.05) for x in later):
-            reject("BROKEN", "اتكسرت — فيه إغلاق خلفها", lo, hi, i)
+        # v9.2: a tiny wick/close poke that reclaims immediately is a sweep, not a broken zone.
+        # Invalidate only on a decisive close past edge (> MAX_BROKEN_TOLERANCE_ATR) OR 2 consecutive closes beyond edge.
+        break_pad = MAX_BROKEN_TOLERANCE_ATR * eval_vol
+        consec_beyond = 0
+        is_broken = False
+        for x in later:
+            past_decisive = (x["close"] < lo - break_pad) if buy else (x["close"] > hi + break_pad)
+            past_edge = (x["close"] < lo) if buy else (x["close"] > hi)
+            if past_decisive:
+                is_broken = True
+                break
+            if past_edge:
+                consec_beyond += 1
+                if consec_beyond >= 2:
+                    is_broken = True
+                    break
+            else:
+                consec_beyond = 0
+        if is_broken:
+            reject("BROKEN", "اتكسرت — إغلاق حاسم أو إغلاقان متتاليان خلفها", lo, hi, i)
             continue
         # v9.0: require REAL displacement (lone wick-pokes without institutional departure caused PF 0.20 in backtest)
         if not ev["displacement"]:
@@ -1141,9 +1167,12 @@ def build_zones(candles: List[dict], current: float, side: str, tf: str,
         touch_started_in_window = False
         departure = None
         dep_pad = MIN_DEPARTURE_ATR * eval_vol
+        close_dep_pad = max(0.35, MIN_DEPARTURE_ATR * 0.7) * eval_vol
         for offset, candle in enumerate(later):
             if not left:
-                if (candle["low"] > hi + dep_pad) if buy else (candle["high"] < lo - dep_pad):
+                wick_clear = (candle["low"] > hi + dep_pad) if buy else (candle["high"] < lo - dep_pad)
+                close_clear = (candle["close"] > hi + close_dep_pad) if buy else (candle["close"] < lo - close_dep_pad)
+                if wick_clear or close_clear:
                     left, departure = True, i + 1 + offset
                 continue
             overlaps = candle["low"] <= hi and candle["high"] >= lo
@@ -1338,8 +1367,9 @@ def combine_zone_confluence(zones: List[dict], min_gap: Optional[float] = None) 
         match = None
         for k in kept:
             k_entry = select_entry(k, k["side"])[0]
-            if (zone_gap(zone, k["anchor_bounds"]) <= min_gap or
-                    (entry is not None and k_entry is not None and abs(entry - k_entry) <= min_gap)):
+            overlaps = zone_gap(zone, k["anchor_bounds"]) <= 0
+            same_entry_pocket = (entry is not None and k_entry is not None and abs(entry - k_entry) <= min_gap)
+            if overlaps or same_entry_pocket:
                 match = k
                 break
         if match is None:
@@ -1353,11 +1383,15 @@ def combine_zone_confluence(zones: List[dict], min_gap: Optional[float] = None) 
             kept.append(item)
             continue
         match["source_zones"].append(source(zone))
-        if zone_gap(zone, match["anchor_bounds"]) <= 0:
-            # Expand invalidation cluster bounds ONLY for genuinely overlapping zones,
-            # never drag SL across empty space to a separate nearby zone.
-            match["cluster_low"] = min(match["cluster_low"], zone["low"])
-            match["cluster_high"] = max(match["cluster_high"], zone["high"])
+        if zone_gap(zone, match["anchor_bounds"]) <= 0 or (
+            entry is not None and select_entry(match, match["side"])[0] is not None
+            and abs(entry - select_entry(match, match["side"])[0]) <= min_gap
+        ):
+            if zone_gap(zone, match["anchor_bounds"]) <= 0:
+                # Expand invalidation cluster bounds ONLY for genuinely overlapping zones,
+                # never drag SL across empty space to a separate nearby zone.
+                match["cluster_low"] = min(match["cluster_low"], zone["low"])
+                match["cluster_high"] = max(match["cluster_high"], zone["high"])
             new_tf = zone["timeframe"] not in match["timeframes"]
             if new_tf:
                 match["timeframes"] = sorted(match["timeframes"] + [zone["timeframe"]])
@@ -1370,15 +1404,17 @@ def combine_zone_confluence(zones: List[dict], min_gap: Optional[float] = None) 
             if zone.get("zone_state") == "TESTING_NOW":
                 match["zone_state"] = "TESTING_NOW"
             match["anchors"] = match["anchors"] + zone["anchors"]
-            _boost_refined(match, zone)
+            if zone_gap(zone, match["anchor_bounds"]) <= 0:
+                _boost_refined(match, zone)
             if match.get("nested_refinement") and "NESTED_REFINEMENT" not in match["evidence_tags"]:
                 match["evidence_tags"].append("NESTED_REFINEMENT")
                 match["score"] = round(min(100.0, match["score"] + 5.0), 1)
                 match["raw_zone_score"] = match["score"]
-            # Merge strong tags (e.g. BOS, FVG_FRESH, ORDER_BLOCK) from overlapping child zone
+            # Merge strong tags (e.g. BOS, FVG_FRESH, ORDER_BLOCK, LIQUIDITY_SWEEP) from merged zone
             for tag in zone.get("evidence_tags", []):
-                if tag in ("BOS", "FVG_FRESH", "ORDER_BLOCK", "VOLUME_EXPANSION") and tag not in match["evidence_tags"]:
+                if tag in ("BOS", "FVG_FRESH", "ORDER_BLOCK", "VOLUME_EXPANSION", "LIQUIDITY_SWEEP", "REJECTION", "INDUCEMENT") and tag not in match["evidence_tags"]:
                     match["evidence_tags"].append(tag)
+            match["evidence_qualified"] = bool(match.get("evidence_qualified") or zone.get("evidence_qualified"))
             match["strength_label"] = ("STRONG" if match["score"] >= MIN_STRONG_ENTRY_STRENGTH else
                                        "MODERATE" if match["score"] >= 50 else "WEAK")
             match["volume_expanded"] = bool(match.get("volume_expanded") or zone.get("volume_expanded"))
@@ -1397,13 +1433,35 @@ def combine_zone_confluence(zones: List[dict], min_gap: Optional[float] = None) 
             twin["cluster_low"] = min(twin["cluster_low"], item["cluster_low"])
             twin["cluster_high"] = max(twin["cluster_high"], item["cluster_high"])
             twin["anchors"] = twin["anchors"] + item["anchors"]
+            added_tf = False
             for tf_name in item.get("timeframes", []):
                 if tf_name not in twin["timeframes"]:
                     twin["timeframes"] = sorted(twin["timeframes"] + [tf_name])
+                    added_tf = True
+            if added_tf:
+                tf_bonus = 10.0 if len(twin["timeframes"]) == 2 else 6.0
+                twin["score"] = round(min(100.0, twin["score"] + tf_bonus), 1)
+                twin["raw_zone_score"] = twin["score"]
+                if "MTF_CONFLUENCE" not in twin["evidence_tags"]:
+                    twin["evidence_tags"].append("MTF_CONFLUENCE")
             if item.get("nested_refinement") and not twin.get("nested_refinement"):
                 twin["nested_refinement"] = True
                 twin["refined_low"] = item["refined_low"]
                 twin["refined_high"] = item["refined_high"]
+                if "NESTED_REFINEMENT" not in twin["evidence_tags"]:
+                    twin["evidence_tags"].append("NESTED_REFINEMENT")
+                    twin["score"] = round(min(100.0, twin["score"] + 5.0), 1)
+                    twin["raw_zone_score"] = twin["score"]
+            for tag in item.get("evidence_tags", []):
+                if tag in ("BOS", "FVG_FRESH", "ORDER_BLOCK", "VOLUME_EXPANSION", "LIQUIDITY_SWEEP", "REJECTION", "INDUCEMENT") and tag not in twin["evidence_tags"]:
+                    twin["evidence_tags"].append(tag)
+            twin["evidence_qualified"] = bool(twin.get("evidence_qualified") or item.get("evidence_qualified"))
+            twin["volume_expanded"] = bool(twin.get("volume_expanded") or item.get("volume_expanded"))
+            twin["fvg_unmitigated"] = bool(twin.get("fvg_unmitigated") or item.get("fvg_unmitigated"))
+            twin["strength_label"] = ("STRONG" if twin["score"] >= MIN_STRONG_ENTRY_STRENGTH else
+                                      "MODERATE" if twin["score"] >= 50 else "WEAK")
+            if item.get("zone_state") == "TESTING_NOW":
+                twin["zone_state"] = "TESTING_NOW"
     kept = final
     return sorted(kept, key=lambda z: (z["distance"], -z["score"]))
 
@@ -1586,6 +1644,10 @@ def select_targets(side: str, zone: dict, entry: float,
     intermediate_candidates: List[dict] = []
     obstacle = None
     for level in ahead:
+        # v9.2: ignore zone-only levels that come purely from same-side zones (not real opposing barriers)
+        z_sides = set(level.get("zone_sides") or [])
+        if level.get("zone_only") and z_sides and z_sides == {side}:
+            continue
         price = level["low"] if up else level["high"]  # first touch of the level
         dist = abs(price - entry)
         tfs = set(level.get("timeframes", []))
@@ -2143,7 +2205,9 @@ def arbitrate_candidates(candidate_map: dict, atr15: float,
         raw_w = c.get("width_atr_raw", (z["high"] - z["low"]) / c["source_atr"])
         if raw_w > MAX_ZONE_WIDTH_ATR:
             mark(c, "EXCLUDED_WIDTH", f"عرض المنطقة أكبر من {MAX_ZONE_WIDTH_ATR} ATR لفريمها")
-        elif c["distance_atr"] > MAX_MONITOR_ZONE_DISTANCE_ATR:
+        elif c.get("distance_source_atr") is not None and c["distance_source_atr"] > MAX_MONITOR_SOURCE_ATR:
+            mark(c, "EXCLUDED_DISTANCE", f"خارج نطاق المراقبة (أبعد من {MAX_MONITOR_SOURCE_ATR} ATR لفريمها)")
+        elif c.get("distance_source_atr") is None and c["distance_atr"] > MAX_MONITOR_ZONE_DISTANCE_ATR:
             mark(c, "EXCLUDED_DISTANCE", "خارج نطاق المراقبة")
 
     def conflict_strength(c: dict) -> float:
@@ -2158,7 +2222,8 @@ def arbitrate_candidates(candidate_map: dict, atr15: float,
         qual_bonus = 8.0 if c.get("evidence_qualified") else 0.0
         return float(c.get("zone_score") or 0) + tf_bonus + confirmed_bonus + bias_bonus + qual_bonus - tests_penalty
 
-    gap_limit = max(independence_gap(atr1h), CONFLICT_GAP_ATR * atr15)
+    # v9.2: only treat BUY/SELL as a hard conflict when they actually overlap or sit within a tight band
+    gap_limit = max(CONFLICT_GAP_ATR * atr15, 0.25 * float(atr1h or 0))
     live = [c for c in every if c["lifecycle"]["status"] == "ACCEPTED"]
     # Evaluate highest-strength pairs first so a weak zone never knocks out a dominant winner
     pairs = []
@@ -2196,15 +2261,22 @@ def arbitrate_candidates(candidate_map: dict, atr15: float,
                               "winner_id": winner["zone_id"], "margin": round(diff, 1),
                               "resolution": f"RESOLVED_TO_{winner['zone_id']}"})
         else:
+            if diff < CONFLICT_RESOLVE_MARGIN:
+                unresolved_why = f"فارق القوة {diff:.1f} < {CONFLICT_RESOLVE_MARGIN}"
+            elif not winner.get("evidence_qualified"):
+                unresolved_why = f"المنطقة الأقوى ({winner['zone_id']}) أدلتها ناقصة"
+            else:
+                unresolved_why = f"المنطقة الأقوى ({winner['zone_id']}) عكس الاتجاه العام بدون تأكيد انعكاس حي"
             mark(b, "CONFLICT_UNRESOLVED",
-                 f"تعارض شراء/بيع متقارب مع {s['zone_id']} (فارق {diff:.1f} < {CONFLICT_RESOLVE_MARGIN}) — غير محسومة",
+                 f"تعارض شراء/بيع متقارب مع {s['zone_id']} ({unresolved_why}) — غير محسومة",
                  s["zone_id"])
             mark(s, "CONFLICT_UNRESOLVED",
-                 f"تعارض شراء/بيع متقارب مع {b['zone_id']} (فارق {diff:.1f} < {CONFLICT_RESOLVE_MARGIN}) — غير محسومة",
+                 f"تعارض شراء/بيع متقارب مع {b['zone_id']} ({unresolved_why}) — غير محسومة",
                  b["zone_id"])
             conflicts.append({"zone_ids": [b["zone_id"], s["zone_id"]], "zone": b["entry_zone"],
                               "opposing_zone": s["entry_zone"], "gap_points": round(gap, 2),
                               "winner_id": None, "margin": round(diff, 1),
+                              "reason": unresolved_why,
                               "resolution": "UNRESOLVED"})
 
     for c in [x for x in every if x["lifecycle"]["status"] == "ACCEPTED"]:
@@ -2234,8 +2306,10 @@ def arbitrate_candidates(candidate_map: dict, atr15: float,
         c["execution_blockers"] = c["qualification_reasons"]
         if status != "ACCEPTED":
             # A rejected/lost/unresolved area carries NO order prices anywhere downstream.
-            c.update(entry_reference=None, stop_loss_reference=None, targets=[], risk_points=None,
-                     first_target_rr=None, rr_reliable=False)
+            c.update(entry_reference=None, stop_loss_reference=None, refined_stop_loss=None,
+                     targets=[], risk_points=None, refined_risk_points=None,
+                     first_target_rr=None, first_target_net_rr=None, refined_net_rr=None,
+                     rr_reliable=False)
             c.pop("playbook", None)
             c["tier"] = "WATCH" if status == "CONFLICT_UNRESOLVED" else "EXCLUDED"
         elif not ready:
@@ -2466,7 +2540,8 @@ def build_levels(frames: Dict[str, List[dict]], current: float,
         tf = z.get("anchor_timeframe") or z.get("timeframe")
         raw.append({"price": z["low"] if sell else z["high"], "kind": "HIGH" if sell else "LOW",
                     "timeframe": tf, "weight": LEVEL_TF_WEIGHT.get(tf, 5), "reaction": False,
-                    "zone": True, "datetime": z.get("origin_datetime"), "broken": False, "spent": False})
+                    "zone": True, "zone_side": z["side"],
+                    "datetime": z.get("origin_datetime"), "broken": False, "spent": False})
     base_atr = atr(frames.get("1h") or []) or atr(frames.get("15min") or [])
     tolerance = max(DUPLICATE_GAP_MIN / 2, LEVEL_CLUSTER_ATR * base_atr)
     groups: List[List[dict]] = []
@@ -2480,6 +2555,8 @@ def build_levels(frames: Dict[str, List[dict]], current: float,
         swings = [x for x in g if not x["zone"]]
         holding = [x for x in g if not x["spent"]]
         has_zone = any(x["zone"] for x in g)
+        zone_only = bool(has_zone and not swings)
+        zone_sides = sorted({x.get("zone_side") for x in g if x.get("zone") and x.get("zone_side")})
         lead = max(holding or g, key=lambda x: (x["weight"], x["reaction"]))
         # Deduplicate touches by pivot timestamp (datetime), NOT rounded price,
         # so exact equal highs/lows count as separate touches!
@@ -2510,6 +2587,8 @@ def build_levels(frames: Dict[str, List[dict]], current: float,
         levels.append({
             "low": round(lo, 5), "high": round(hi, 5), "role": role, "strength": strength,
             "is_strong": strength >= STRONG_LEVEL,
+            "zone_only": zone_only,
+            "zone_sides": zone_sides,
             "timeframes": sorted({x["timeframe"] for x in g if x["timeframe"] in TIMEFRAMES}, key=TIMEFRAMES.index),
             "evidence_count": touches + int(has_zone) + int(reaction),
             "type": kind_ar, "reason_ar": " + ".join(reasons), "flipped": flipped,
@@ -2916,22 +2995,28 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
                 })
     buy_zones = [z for z in buy_zones if z.get("width_atr_raw") is not None and z["width_atr_raw"] <= MAX_ZONE_WIDTH_ATR]
     sell_zones = [z for z in sell_zones if z.get("width_atr_raw") is not None and z["width_atr_raw"] <= MAX_ZONE_WIDTH_ATR]
+    def _outside_monitor(z: dict) -> bool:
+        src_atr = float(z.get("source_atr") or current_vol or 0)
+        if src_atr > 0:
+            return (z["distance"] / src_atr) > MAX_MONITOR_SOURCE_ATR
+        return z.get("distance_atr") is None or z["distance_atr"] > MAX_MONITOR_ZONE_DISTANCE_ATR
+
     rejected_extreme_zones = {
-        "buy": sum(1 for z in buy_zones if z.get("distance_atr", 1e99) > MAX_MONITOR_ZONE_DISTANCE_ATR),
-        "sell": sum(1 for z in sell_zones if z.get("distance_atr", 1e99) > MAX_MONITOR_ZONE_DISTANCE_ATR)
+        "buy": sum(1 for z in buy_zones if _outside_monitor(z)),
+        "sell": sum(1 for z in sell_zones if _outside_monitor(z))
     }
     for side_name, side_zones in (("BUY", buy_zones), ("SELL", sell_zones)):
         for z in side_zones:
-            if z.get("distance_atr") is None or z["distance_atr"] > MAX_MONITOR_ZONE_DISTANCE_ATR:
+            if _outside_monitor(z):
                 excluded_raw.append({
                     "side": side_name, "timeframe": "+".join(z.get("timeframes", [])),
                     "low": z["low"], "high": z["high"], "mid": z["mid"],
                     "reason_code": "OUTSIDE_MONITOR_RANGE",
-                    "reason_ar": f"بعيدة عن السعر المرجعي بأكثر من {MAX_MONITOR_ZONE_DISTANCE_ATR} ATR — محفوظة كسجل مستبعد",
+                    "reason_ar": f"بعيدة عن السعر المرجعي بأكثر من {MAX_MONITOR_SOURCE_ATR} ATR لفريمها — محفوظة كسجل مستبعد",
                     "age_candles": z.get("age_candles")
                 })
-    buy_zones = [z for z in buy_zones if z.get("distance_atr") is not None and z["distance_atr"] <= MAX_MONITOR_ZONE_DISTANCE_ATR]
-    sell_zones = [z for z in sell_zones if z.get("distance_atr") is not None and z["distance_atr"] <= MAX_MONITOR_ZONE_DISTANCE_ATR]
+    buy_zones = [z for z in buy_zones if not _outside_monitor(z)]
+    sell_zones = [z for z in sell_zones if not _outside_monitor(z)]
 
     data_blocked = quality["analysis_blocked"] or stale
     discovery_map = build_candidate_map(
@@ -3107,6 +3192,11 @@ def analyze_market(frames: Dict[str, List[dict]], quality: dict,
         "key_reference_levels": ref_levels,
         "strong_reversal_areas": strong_reversal_areas(discovery_map),
         "ultra_pending_reversals": ultra_pending_reversals(discovery_map, data_blocked=data_blocked),
+        "reversal_ladder": build_reversal_ladder(
+            discovery_map, current=current, volatility=current_vol,
+            bias=bias, operational_bias=operational_bias,
+            dealing_range=dealing_range, conditions=conditions,
+            data_blocked=data_blocked, limit=MAX_LADDER_PER_SIDE),
         "liquidity_report": build_liquidity_report(frames, current),
         "price_path": path,
         "data_integrity": build_data_integrity_diagnostics(
@@ -3924,9 +4014,11 @@ def _pending_precision_score(c: dict) -> float:
     elif "1h" in tfs and "15min" in tfs:
         score += 14.0
     elif "1h" in tfs:
-        score += 9.0
+        score += 10.0
     if c.get("nested_refinement"):
         score += 8.0
+    elif "MTF_CONFLUENCE" in tags:
+        score += 4.0
     # 2. Institutional origin evidence
     if "DISPLACEMENT" in tags:
         score += 10.0
@@ -3939,17 +4031,21 @@ def _pending_precision_score(c: dict) -> float:
     if "FVG_FRESH" in tags:
         score += 9.0
     elif "FVG" in tags:
-        score += 2.0
+        score += 3.0
     if "LIQUIDITY_SWEEP" in tags:
         score += 6.0
     if "VOLUME_EXPANSION" in tags:
         score += 4.0
-    # 3. Virgin / untouched priority
+    if "REJECTION" in tags:
+        score += 3.0
+    if "INDUCEMENT" in tags:
+        score += 3.0
+    # 3. Virgin / untouched priority (1 clean retest is penalized mildly, not wiped out)
     tests = int(c.get("zone_tests") or 0)
     if tests == 0:
         score += 8.0
     elif tests == 1:
-        score -= 4.0
+        score -= 2.0
     else:
         score -= 15.0
     # 4. Dealing-range Premium/Discount/OTE & gold session references
@@ -3961,29 +4057,30 @@ def _pending_precision_score(c: dict) -> float:
         if (buy and dr_z == "DISCOUNT") or (not buy and dr_z == "PREMIUM"):
             score += 4.0
         elif (buy and dr_z == "PREMIUM") or (not buy and dr_z == "DISCOUNT"):
-            score -= 8.0
+            score -= 6.0
     if "PWH_PWL_CONFLUENCE" in tags:
         score += 6.0
     elif "PDH_PDL_CONFLUENCE" in tags:
         score += 5.0
     if "ASIAN_RANGE_CONFLUENCE" in tags:
         score += 3.0
-    # 5. Precision width & distance hygiene
+    # 5. Precision width hygiene
     raw_w = c.get("width_atr_raw")
     if raw_w is not None:
         if raw_w <= 0.9:
             score += 4.0
         elif raw_w > ULTRA_MAX_ZONE_WIDTH_ATR:
-            score -= 8.0
-    # 6. Contextual bias penalty if fighting strong macro trend without HTF BOS
-    if not c.get("directional_alignment") and not ("4h" in tfs and "BOS" in tags):
-        score -= 10.0
+            score -= 6.0
+    # 6. Fair counter-trend adjustment: reversals naturally form against the prior leg
+    has_htf_shift = ("4h" in tfs and "BOS" in tags) or ("LIQUIDITY_SWEEP" in tags and "BOS" in tags)
+    if not c.get("directional_alignment") and not has_htf_shift:
+        score -= 6.0
     return round(max(0.0, min(100.0, score)), 1)
 
 
 def ultra_pending_reversals(candidate_map: dict, data_blocked: bool = False,
-                            limit: int = 3) -> dict:
-    """Dedicated pre-touch PENDING LIMIT reversal list — ZERO live confirmation wait required."""
+                            limit: int = 4) -> dict:
+    """Dedicated pre-touch PENDING LIMIT reversal list — ordered closest to farthest within each tier."""
     out = {}
     for key in ("buy", "sell"):
         picked = []
@@ -3999,7 +4096,7 @@ def ultra_pending_reversals(candidate_map: dict, data_blocked: bool = False,
                 if ULTRA_REQUIRE_HTF and not (tfs & {"1h", "4h"}):
                     continue
                 tests = int(c.get("zone_tests") or 0)
-                if ULTRA_REQUIRE_VIRGIN and tests > 0:
+                if tests > 1:
                     continue
                 raw_w = c.get("width_atr_raw")
                 if raw_w is not None and raw_w > MAX_ZONE_WIDTH_ATR:
@@ -4013,7 +4110,11 @@ def ultra_pending_reversals(candidate_map: dict, data_blocked: bool = False,
                 pscore = _pending_precision_score(c)
                 if pscore < HIGH_LIMIT_MIN_SCORE:
                     continue
-                tier = "ULTRA_LIMIT" if pscore >= ULTRA_MIN_SCORE else "HIGH_LIMIT"
+                is_ultra = (
+                    pscore >= ULTRA_MIN_SCORE
+                    and (not ULTRA_REQUIRE_VIRGIN or tests == 0)
+                )
+                tier = "ULTRA_LIMIT" if is_ultra else "HIGH_LIMIT"
                 picked.append({
                     "side": c["side"],
                     "pending_tier": tier,
@@ -4035,15 +4136,250 @@ def ultra_pending_reversals(candidate_map: dict, data_blocked: bool = False,
                     "reference_confluences": list(c.get("reference_confluences", [])),
                     "timeframes": list(c["zone_timeframes"]),
                     "evidence": list(c["evidence_tags"]),
+                    "zone_tests": tests,
                     "trade_management": dict(c.get("trade_management", {})),
                     "distance_from_current": c.get("distance_from_current"),
+                    "distance_source_atr": dist_atr,
                     "zone_state": c.get("zone_state", "PENDING"),
                     "requires_live_confirmation": False,
                     "status": "READY_PENDING_LIMIT",
                 })
-        picked.sort(key=lambda x: (x["pending_tier"] != "ULTRA_LIMIT", -x["precision_score"], x["distance_from_current"]))
+        # v9.2: sort strictly closest-to-farthest within each precision tier
+        picked.sort(key=lambda x: (x["pending_tier"] != "ULTRA_LIMIT", x["distance_from_current"], -x["precision_score"]))
         out[key] = picked[:limit]
     return out
+
+
+def _zone_analyst_read(c: dict, pscore: float, tier: str,
+                       bias: str, conditions: Optional[dict]) -> str:
+    """Build a concise, realistic Arabic analyst sentence explaining the zone's story."""
+    buy = c["side"] == "BUY"
+    tags = set(c.get("evidence_tags", []))
+    tfs = set(c.get("zone_timeframes", []))
+    tests = int(c.get("zone_tests") or 0)
+    parts: List[str] = []
+
+    if c.get("zone_state") == "TESTING_NOW":
+        parts.append("السعر يختبرها حاليًا")
+    elif tests == 0:
+        parts.append("منطقة بكر لم تُختبر بعد")
+    else:
+        parts.append("اختُبرت مرة واحدة سابقًا (سيولة أقل نسبيًا)")
+
+    origin_bits = []
+    if "ORDER_BLOCK" in tags:
+        origin_bits.append("أوردر بلوك")
+    if "FVG_FRESH" in tags:
+        origin_bits.append("فجوة FVG مفتوحة")
+    if "BOS" in tags:
+        origin_bits.append("كسر هيكل BOS")
+    elif "MICRO_MSS" in tags:
+        origin_bits.append("تحول هيكل MSS")
+    if "LIQUIDITY_SWEEP" in tags:
+        origin_bits.append("سحب سيولة")
+    if origin_bits:
+        parts.append("مدعومة بـ " + " + ".join(origin_bits[:3]))
+
+    if c.get("in_ote_zone"):
+        parts.append("داخل منطقة OTE الذهبية")
+    else:
+        dr_z = c.get("dealing_range_zone")
+        if buy and dr_z == "DISCOUNT":
+            parts.append("في منطقة خصم (شراء مريح)")
+        elif not buy and dr_z == "PREMIUM":
+            parts.append("في منطقة علاوة (بيع مريح)")
+        elif (buy and dr_z == "PREMIUM") or (not buy and dr_z == "DISCOUNT"):
+            parts.append("موقعها السعري غير مثالي بالنسبة للنطاق")
+
+    expected = "BULLISH" if buy else "BEARISH"
+    if bias == expected:
+        parts.append("ومع الاتجاه العام")
+    elif bias in ("BULLISH", "BEARISH"):
+        if "4h" in tfs and "BOS" in tags:
+            parts.append("عكس الاتجاه العام لكن مدعومة بكسر هيكل 4س")
+        else:
+            parts.append("عكس الاتجاه العام — احترم التأكيد أو خفف المخاطرة")
+
+    rr = c.get("first_target_rr")
+    net_rr = c.get("first_target_net_rr")
+    obs = c.get("first_obstacle")
+    if c.get("confirmation", {}).get("invalidated_after_touch"):
+        parts.append("⚠️ كُسرت بإغلاق بعد اللمس — ملغاة")
+    elif conditions and conditions.get("market_closed"):
+        parts.append("للمراجعة قبل الافتتاح (السوق مغلق)")
+    elif conditions and conditions.get("news_active"):
+        parts.append("لا تنفيذ أثناء الخبر النشط")
+    elif not c.get("targets"):
+        parts.append("بدون هدف هيكلي قوي واضح حتى الآن")
+    elif rr is not None and rr < MIN_TARGET_RR:
+        parts.append(f"أقرب حاجز قوي قريب جدًا (RR {rr:.2f}) — تفاعل أو جني جزئي فقط")
+    elif obs:
+        parts.append(f"انتبه لعائق بسيط عند {fmt_price(obs['price'])}")
+    elif tier == "ULTRA_LIMIT":
+        parts.append("جاهزة كأمر معلق عالي الدقة")
+    elif tier == "HIGH_LIMIT":
+        parts.append(f"مرشحة كأمر معلق جيد (صافي R:R {net_rr})")
+    elif tier == "CONFIRM_FIRST":
+        parts.append("انتظر شمعة رفض أو CHoCH/MSS داخلها قبل الدخول")
+
+    return "، ".join(parts) + "."
+
+
+def build_reversal_ladder(candidate_map: dict, current: float, volatility: float,
+                          bias: str = "NEUTRAL", operational_bias: str = "NEUTRAL",
+                          dealing_range: Optional[dict] = None,
+                          conditions: Optional[dict] = None,
+                          data_blocked: bool = False,
+                          limit: int = MAX_LADDER_PER_SIDE) -> dict:
+    """Closest-to-farthest BUY (below price) & SELL (above price) reversal entry map.
+    Never hides real structural zones because of weekend/news/strict ULTRA filters; instead
+    labels each zone honestly as ULTRA_LIMIT / HIGH_LIMIT / CONFIRM_FIRST / WATCH."""
+    market_paused = bool(
+        data_blocked
+        or (conditions and (
+            conditions.get("market_closed")
+            or conditions.get("news_active")
+            or conditions.get("anomalous_last_candle")
+            or conditions.get("market_quiet")
+        ))
+    )
+    ladder: Dict[str, List[dict]] = {"buy": [], "sell": []}
+    for key, side in (("buy", "BUY"), ("sell", "SELL")):
+        buy = side == "BUY"
+        raw_items = []
+        for c in candidate_map.get(key, {}).get("accepted_candidates", []):
+            z = c["entry_zone"]
+            ref = c.get("entry_reference")
+            if ref is None:
+                continue
+            # Keep BUY zones at/below current (or TESTING_NOW) and SELL zones at/above current (or TESTING_NOW)
+            testing = c.get("zone_state") == "TESTING_NOW" or (z["low"] <= current <= z["high"])
+            if not testing:
+                if buy and z["low"] > current:
+                    continue
+                if not buy and z["high"] < current:
+                    continue
+            pscore = _pending_precision_score(c)
+            tfs = set(c.get("zone_timeframes", []))
+            has_htf = bool(tfs & {"1h", "4h"})
+            tests = int(c.get("zone_tests") or 0)
+            net_rr = c.get("first_target_net_rr")
+            rr = c.get("first_target_rr")
+            invalidated = bool(c.get("confirmation", {}).get("invalidated_after_touch"))
+            dist = float(c.get("distance_from_current") or abs(current - ref))
+            dist_atr = c.get("distance_source_atr")
+            rr_ok = (net_rr is not None and ULTRA_MIN_NET_RR <= net_rr <= ULTRA_MAX_NET_RR)
+            ev_ok = bool(c.get("evidence_qualified"))
+            confirmed = bool(c.get("confirmation", {}).get("reversal_confirmed") or c.get("confirmation", {}).get("confirmed"))
+            expected = "BULLISH" if buy else "BEARISH"
+            counter = bias in ("BULLISH", "BEARISH") and bias != expected
+            has_htf_shift = ("4h" in tfs and "BOS" in set(c.get("evidence_tags", []))) or (
+                "LIQUIDITY_SWEEP" in set(c.get("evidence_tags", [])) and "BOS" in set(c.get("evidence_tags", []))
+            )
+
+            if invalidated:
+                tier = "INVALIDATED"
+                tier_ar = "ملغاة (كُسرت)"
+            elif not market_paused and ev_ok and has_htf and tests == 0 and rr_ok and pscore >= ULTRA_MIN_SCORE and (dist_atr is None or dist_atr <= MAX_PENDING_DISTANCE_ATR):
+                tier = "ULTRA_LIMIT"
+                tier_ar = "أمر معلق فائق الدقة"
+            elif not market_paused and ev_ok and has_htf and tests <= 1 and rr_ok and pscore >= HIGH_LIMIT_MIN_SCORE and (dist_atr is None or dist_atr <= MAX_PENDING_DISTANCE_ATR):
+                tier = "HIGH_LIMIT"
+                tier_ar = "أمر معلق عالي الجودة"
+            elif ev_ok and (rr is None or rr >= MIN_TARGET_RR) and (confirmed or (not counter or has_htf_shift)):
+                tier = "CONFIRM_FIRST"
+                tier_ar = "تفاعل وانتظار تأكيد"
+            else:
+                tier = "WATCH"
+                tier_ar = "منطقة مراقبة"
+
+            if tier == "INVALIDATED":
+                continue
+
+            raw_items.append({
+                "side": side,
+                "order_type": "BUY_LIMIT" if buy else "SELL_LIMIT",
+                "ladder_tier": tier,
+                "ladder_tier_ar": tier_ar,
+                "zone_state": c.get("zone_state", "PENDING"),
+                "testing_now": testing,
+                "distance_from_current": round(dist, 2),
+                "distance_15m_atr": c.get("distance_atr"),
+                "distance_source_atr": dist_atr,
+                "zone": dict(z),
+                "refined_zone": dict(c.get("refined_zone", z)),
+                "nested_refinement": bool(c.get("nested_refinement")),
+                "reference_price": ref,
+                "entry_evidence": list(c.get("entry_evidence", [])),
+                "stop_loss": c.get("stop_loss_reference"),
+                "refined_stop_loss": c.get("refined_stop_loss"),
+                "risk_points": c.get("risk_points"),
+                "first_target_rr": rr,
+                "first_target_net_rr": net_rr,
+                "refined_net_rr": c.get("refined_net_rr"),
+                "targets": [dict(t) for t in c.get("targets", [])[:2]],
+                "first_obstacle": c.get("first_obstacle"),
+                "precision_score": pscore,
+                "strength": c.get("zone_score"),
+                "timeframes": list(c.get("zone_timeframes", [])),
+                "evidence": list(c.get("evidence_tags", [])),
+                "zone_tests": tests,
+                "dealing_range_zone": c.get("dealing_range_zone"),
+                "in_ote_zone": bool(c.get("in_ote_zone")),
+                "reference_confluences": list(c.get("reference_confluences", [])),
+                "directional_alignment": bool(c.get("directional_alignment")),
+                "confirmed": confirmed,
+                "trade_management": dict(c.get("trade_management", {})),
+                "qualification_reasons": list(c.get("qualification_reasons", [])),
+                "analyst_read_ar": _zone_analyst_read(c, pscore, tier, bias, conditions),
+            })
+
+        # Strictly order closest-to-price -> farthest (TESTING_NOW always first!)
+        raw_items.sort(key=lambda x: (not x["testing_now"], x["distance_from_current"], -x["precision_score"]))
+        for rank, item in enumerate(raw_items[:limit], 1):
+            item["rank_from_price"] = rank
+        ladder[key] = raw_items[:limit]
+
+    nearest_buy = ladder["buy"][0] if ladder["buy"] else None
+    nearest_sell = ladder["sell"][0] if ladder["sell"] else None
+    dr_ratio = zone_range_ratio(current, dealing_range) if dealing_range and dealing_range.get("valid") else None
+    if dr_ratio is not None:
+        dr_pos = "DISCOUNT" if dr_ratio <= 0.45 else "PREMIUM" if dr_ratio >= 0.55 else "EQUILIBRIUM"
+        dr_pct = round(dr_ratio * 100.0, 1)
+    else:
+        dr_pos, dr_pct = "UNKNOWN", None
+
+    pos_ar = {"DISCOUNT": "منطقة خصم (تحت منتصف النطاق)", "PREMIUM": "منطقة علاوة (فوق منتصف النطاق)", "EQUILIBRIUM": "منتصف النطاق (توازن)"}.get(dr_pos, "غير محدد")
+    bias_ar = {"BULLISH": "صاعد", "BEARISH": "هابط"}.get(bias, "عرضي / غير محسوم")
+    if nearest_buy and nearest_sell:
+        summary_ar = (
+            f"السعر الآن ({fmt_price(current)}) في {pos_ar}"
+            + (f" ({dr_pct}%)" if dr_pct is not None else "")
+            + f" باتجاه عام {bias_ar}. أقرب طلب شراء عند {fmt_price(nearest_buy['reference_price'])} "
+            f"(بعد {nearest_buy['distance_from_current']:.2f}$) وأقرب عرض بيع عند {fmt_price(nearest_sell['reference_price'])} "
+            f"(بعد {nearest_sell['distance_from_current']:.2f}$)."
+        )
+    elif nearest_buy:
+        summary_ar = f"السعر ({fmt_price(current)}) في {pos_ar} | أقرب طلب شراء عند {fmt_price(nearest_buy['reference_price'])} (بعد {nearest_buy['distance_from_current']:.2f}$)، ولا توجد منطقة بيع قريبة نظيفة."
+    elif nearest_sell:
+        summary_ar = f"السعر ({fmt_price(current)}) في {pos_ar} | أقرب عرض بيع عند {fmt_price(nearest_sell['reference_price'])} (بعد {nearest_sell['distance_from_current']:.2f}$)، ولا توجد منطقة شراء قريبة نظيفة."
+    else:
+        summary_ar = f"السعر ({fmt_price(current)}) في {pos_ar} | لا توجد مناطق انعكاس نظيفة حاليًا — يُفضّل الانتظار لحين تكوّن اندفاع جديد."
+
+    return {
+        "order_policy": "CLOSEST_TO_FARTHEST_FROM_CURRENT_PRICE",
+        "market_paused": market_paused,
+        "dealing_range_position": dr_pos,
+        "dealing_range_pct": dr_pct,
+        "summary_ar": summary_ar,
+        "buy": ladder["buy"],
+        "sell": ladder["sell"],
+        "counts": {"buy": len(ladder["buy"]), "sell": len(ladder["sell"])},
+        "nearest_battlefield": {
+            "nearest_buy": nearest_buy,
+            "nearest_sell": nearest_sell,
+        },
+    }
 
 
 def strong_reversal_areas(candidate_map: dict, limit: int = 4) -> dict:
@@ -4054,12 +4390,11 @@ def strong_reversal_areas(candidate_map: dict, limit: int = 4) -> dict:
                  if c.get("evidence_qualified") and c.get("entry_reference") is not None
                  and c.get("rr_reliable")
                  and c.get("zone_score", 0) >= max(STRONG_REVERSAL_MIN_SCORE, MIN_STRONG_ENTRY_STRENGTH)]
-        # Prefer: qualified -> nested/HTF -> highest precision score -> nearest (pending-first friendly)
+        # Closest-to-farthest first among qualified high-strength zones
         items.sort(key=lambda c: (
             c["qualification"] != "QUALIFIED",
-            not bool(c.get("nested_refinement")),
-            -_pending_precision_score(c) if PENDING_LIMIT_MODE else -c["zone_score"],
             c["distance_from_current"],
+            -_pending_precision_score(c) if PENDING_LIMIT_MODE else -c["zone_score"],
         ))
         out[key] = [{"zone": dict(c["entry_zone"]),
                      "refined_zone": dict(c.get("refined_zone", c["entry_zone"])),
@@ -4084,107 +4419,119 @@ def strong_reversal_areas(candidate_map: dict, limit: int = 4) -> dict:
                      "targets": [dict(t) for t in c["targets"]],
                      "trade_management": dict(c.get("trade_management", {})),
                      "zone_state": c.get("zone_state", "PENDING"),
+                     "distance_from_current": c.get("distance_from_current"),
                      "status": c["qualification"],
                      "notes": list(c["qualification_reasons"])}
                     for c in items[:limit]]
     return out
 
 
+_LADDER_BADGE = {
+    "ULTRA_LIMIT": "💎",
+    "HIGH_LIMIT": "⚡",
+    "CONFIRM_FIRST": "🎯",
+    "WATCH": "👁",
+}
+
+
 def _reversal_section(result: dict) -> List[str]:
-    ultra = result.get("ultra_pending_reversals", {})
-    lines = ["", "══ 🎯 أوامر الانعكاس المعلقة عالية الدقة (v9.1 — بدون انتظار تأكيد) ══"]
-    has_any_ultra = bool(ultra.get("buy") or ultra.get("sell"))
-    for key, title in (("buy", "🟢 BUY LIMIT (نقاط انعكاس شراء معلقة)"), ("sell", "🔴 SELL LIMIT (نقاط انعكاس بيع معلقة)")):
+    ladder = result.get("reversal_ladder") or {}
+    lines = ["", "══ 🎯 سلّم نقاط الانعكاس (من الأقرب للسعر للأبعد) ══"]
+    if ladder.get("summary_ar"):
+        lines.append(ladder["summary_ar"])
+    if ladder.get("market_paused"):
+        lines.append("ℹ️ تنبيه: ظروف السوق الحالية توقف الأوامر الفورية، لكن خريطة المناطق بالأسفل كاملة للمتابعة والتجهيز.")
+
+    for key, title in (
+        ("buy", "🟢 انعكاس الشراء — من الأقرب تحت السعر للأبعد"),
+        ("sell", "🔴 انعكاس البيع — من الأقرب فوق السعر للأبعد"),
+    ):
         lines += ["", title]
-        items = ultra.get(key) or []
+        items = ladder.get(key) or []
         if not items:
-            lines.append("لا توجد نقطة معلقة عالية الدقة تستوفي كل الشروط حاليًا.")
-        for i, a in enumerate(items, 1):
-            evidence = "، ".join(EVIDENCE_AR.get(t, t) for t in a["evidence"])
-            rz = a.get("refined_zone") or a["zone"]
-            ref_txt = f" | الجيب الدقيق: {_band(rz['low'], rz['high'])}" if a.get("nested_refinement") else ""
-            r_sl_txt = f" (أو دقيق: {fmt_price(a['refined_stop_loss'])})" if a.get("refined_stop_loss") else ""
-            ote_txt = " | OTE" if a.get("in_ote_zone") else ""
-            dr_txt = (f" | {a['dealing_range_zone']}{ote_txt}"
-                      if a.get("dealing_range_zone") in ("DISCOUNT", "PREMIUM") else ote_txt)
-            tm = a.get("trade_management") or {}
+            lines.append("لا توجد منطقة انعكاس نظيفة وموثوقة في هذا الاتجاه حاليًا.")
+            continue
+        for item in items:
+            badge = _LADDER_BADGE.get(item["ladder_tier"], "•")
+            now_tag = " | 🔥 داخلها الآن" if item.get("testing_now") else ""
+            dist_atr_txt = f" ({item['distance_source_atr']} ATR)" if item.get("distance_source_atr") is not None else ""
+            rz = item.get("refined_zone") or item["zone"]
+            ref_txt = f" | جيب دقيق: {_band(rz['low'], rz['high'])}" if item.get("nested_refinement") else ""
+            r_sl_txt = f" (دقيق: {fmt_price(item['refined_stop_loss'])})" if item.get("refined_stop_loss") else ""
+            rr_txt = (
+                f" | صافي R:R: {item['first_target_net_rr']}"
+                if item.get("first_target_net_rr") is not None
+                else (f" | R:R: {item['first_target_rr']}" if item.get("first_target_rr") is not None else "")
+            )
             lines += [
-                f"{i}) [{a['pending_tier']}] {a['order_type']} عند {fmt_price(a['reference_price'])} | دقة {a['precision_score']:.0f}/100 | {tf_names_ar(a['timeframes'])}{dr_txt}",
-                f"   المنطقة: {_band(a['zone']['low'], a['zone']['high'])}{ref_txt}",
-                f"   الوقف الهيكلي: {fmt_price(a['stop_loss'])}{r_sl_txt} | صافي R:R لـ TP1: {a.get('first_target_net_rr')}",
-                f"   الأدلة: {evidence}",
+                f"{item['rank_from_price']}) {badge} [{item['ladder_tier_ar']}] {item['order_type']} عند {fmt_price(item['reference_price'])}"
+                f" | بعد {item['distance_from_current']:.2f}${dist_atr_txt}{now_tag}",
+                f"   المنطقة: {_band(item['zone']['low'], item['zone']['high'])}{ref_txt} | {tf_names_ar(item['timeframes'])} | دقة {item['precision_score']:.0f}/100",
+                f"   الوقف: {fmt_price(item.get('stop_loss'))}{r_sl_txt}{rr_txt}",
             ]
-            lines += [f"   {t['name']}: {fmt_price(t['price'])} (RR صافي {t.get('net_rr', t.get('rr'))}) — {t['reason_ar']}" for t in a["targets"]]
-            if tm.get("breakeven_trigger"):
-                lines.append(f"   الإدارة: تأمين على الدخول (BE) عند {fmt_price(tm['breakeven_trigger'])} | {tm.get('early_invalidation', '')}")
-    if not has_any_ultra:
-        lines.append("ℹ️ المحرك يرفض إصدار أمر معلق عشوائي عند غياب توافق مؤسسي قوي.")
-    areas = result.get("strong_reversal_areas", {})
-    lines += ["", "══ ⭐ مناطق الانعكاس القوية (مرجعية للمراقبة) ══"]
-    for key, title in (("buy", "🟢 مناطق قوية لانعكاس الشراء"), ("sell", "🔴 مناطق قوية لانعكاس البيع")):
-        lines += ["", title]
-        if not areas.get(key):
-            lines.append("لا توجد منطقة قوية بأدلة كافية حاليًا.")
-        for i, a in enumerate(areas.get(key, []), 1):
-            evidence = "، ".join(EVIDENCE_AR.get(t, t) for t in a["evidence"])
-            state = "مؤهلة" if a["status"] == "QUALIFIED" else "مراقبة: " + "؛ ".join(a["notes"][:2])
-            rz = a.get("refined_zone") or a["zone"]
-            ref_txt = (f" | جيب الدخول الدقيق: {_band(rz['low'], rz['high'])}"
-                       if a.get("nested_refinement") else "")
-            dr_txt = (f" | النطاق: {a['dealing_range_zone']}"
-                      if a.get("dealing_range_zone") in ("DISCOUNT", "PREMIUM") else "")
-            conf_txt = " | ✅ مؤكدة" if a.get("confirmed") else ""
-            lines += [f"{i}) {_band(a['zone']['low'], a['zone']['high'])}{ref_txt} | قوة {a['strength']:.0f} | {tf_names_ar(a['timeframes'])}{dr_txt}{conf_txt}",
-                      f"   الدخول: {fmt_price(a['reference_price'])} | الوقف: {fmt_price(a.get('stop_loss'))}",
-                      f"   الأدلة: {evidence}"]
-            lines += [f"   {t['name']}: {fmt_price(t['price'])} (RR {t.get('rr')}) — {t['reason_ar']}" for t in a["targets"]]
-            if not a["targets"]:
-                lines.append("   الأهداف: لا يوجد مستوى قوي مرصود")
-            lines.append(f"   الحالة: {state}")
+            if item.get("targets"):
+                tp_bits = [f"{t['name']}: {fmt_price(t['price'])} (RR {t.get('net_rr', t.get('rr'))})" for t in item["targets"]]
+                lines.append("   الأهداف: " + " | ".join(tp_bits))
+            else:
+                lines.append("   الأهداف: لا يوجد هدف هيكلي قوي مرصود بعد")
+            tm = item.get("trade_management") or {}
+            if tm.get("early_invalidation"):
+                lines.append(f"   الإلغاء: {tm['early_invalidation']}")
+            lines.append(f"   القراءة: {item['analyst_read_ar']}")
+
+    ultra = result.get("ultra_pending_reversals", {})
+    if ultra.get("buy") or ultra.get("sell"):
+        lines += ["", "══ 📌 ملخص الأوامر المعلقة الجاهزة (بدون انتظار تأكيد) ══"]
+        for key, label in (("buy", "🟢 BUY LIMIT"), ("sell", "🔴 SELL LIMIT")):
+            for a in (ultra.get(key) or [])[:2]:
+                lines.append(
+                    f"- [{a['pending_tier']}] {label} عند {fmt_price(a['reference_price'])}"
+                    f" | وقف {fmt_price(a['stop_loss'])}"
+                    f" | TP1 {fmt_price(a['targets'][0]['price'])} (صافي RR {a.get('first_target_net_rr')})"
+                    f" | دقة {a['precision_score']:.0f}/100"
+                )
     return lines
 
 
 def build_telegram_report(result: dict) -> str:
-    """Six separate sections; reads the finished decisions and never re-derives them."""
+    """Clean, analyst-grade Arabic market report led by the closest-to-farthest reversal ladder."""
     market = result.get("market", {})
     current = float(result.get("current_price") or 0)
     cmap = result.get("research_candidate_map", {})
     quality = result.get("data_validation", {})
-    lines = [f"📊 {ENGINE_NAME} | {SYMBOL} | v{VERSION}",
-             f"السعر: {fmt_price(current)} ({'لحظي' if result.get('price_source') == 'LIVE_QUOTE' else 'آخر إغلاق مكتمل 15د — ليس سعرًا لحظيًا'})",
-             f"سلامة البيانات: {quality.get('status', 'غير متاح')}"]
-    lines += ["⚠️ " + str(w) for w in result.get("market_conditions", {}).get("warnings", [])[:6]]
+    bias = market.get("directional_bias")
+    op_bias = market.get("operational_bias")
+    bias_ar = {"BULLISH": "صاعد", "BEARISH": "هابط"}.get(bias, "عرضي / غير محسوم")
+    op_ar = {"BULLISH": "صاعد", "BEARISH": "هابط"}.get(op_bias, "عرضي / متذبذب")
+    lines = [
+        f"📊 {ENGINE_NAME} | {SYMBOL} | v{VERSION}",
+        f"السعر: {fmt_price(current)} ({'لحظي' if result.get('price_source') == 'LIVE_QUOTE' else 'آخر إغلاق مكتمل 15د — ليس لحظيًا'})",
+        f"الاتجاه العام: {bias_ar} (توافق {market.get('timeframe_alignment_score')}) | الاتجاه التشغيلي (4س/1س/15د): {op_ar}",
+        f"سلامة البيانات: {quality.get('status', 'غير متاح')}",
+    ]
+    lines += ["⚠️ " + str(w) for w in result.get("market_conditions", {}).get("warnings", [])[:5]]
 
-    lines += ["", "══ 1) الأوامر المعلقة ══"]
+    # Lead immediately with the closest-to-farthest reversal ladder (real market roadmap)
+    lines += _reversal_section(result)
+
+    lines += ["", "══ 1) ملخص القرار والتعارضات ══"]
     ready = {k: cmap.get(k, {}).get("qualified_candidates", []) for k in ("buy", "sell")}
-    for key, word in (("buy", "🟢 أقوى مرشح شراء"), ("sell", "🔴 أقوى مرشح بيع")):
+    for key, word in (("buy", "🟢 أقوى أمر شراء مؤهل"), ("sell", "🔴 أقوى أمر بيع مؤهل")):
         if ready[key]:
             lines += _order_lines(ready[key][0], word)
         else:
-            lines.append(f"{word}: لا توجد فرصة مؤهلة — الأدلة غير كافية ولا يتم اختراع سعر.")
-    rest = sorted(ready["buy"][1:] + ready["sell"][1:], key=lambda c: -c["selection_score"])
-    for i, c in enumerate(rest, 2):
-        lines += _order_lines(c, f"فرصة تالية — {_dir_word(c['side'])}")
+            lines.append(f"{word}: لا يوجد حاليًا (انظر سلّم نقاط الانعكاس أعلاه لأقرب مناطق المراقبة/التفاعل).")
     for conflict in cmap.get("conflicts", []):
         a, b = conflict["zone"], conflict["opposing_zone"]
         if conflict.get("resolution") == "UNRESOLVED":
-            lines.append(f"⚔️ منطقة غير محسومة: {_band(a['low'], a['high'])} يقابلها {_band(b['low'], b['high'])} — لا أمر.")
+            why = f" — {conflict['reason']}" if conflict.get("reason") else ""
+            lines.append(f"⚔️ تعارض غير محسوم: {_band(a['low'], a['high'])} يقابلها {_band(b['low'], b['high'])}{why}.")
         else:
             lines.append(f"⚖️ تعارض محسوم لصالح {conflict.get('winner_id')}: {_band(a['low'], a['high'])} مقابل {_band(b['low'], b['high'])} (فارق {conflict.get('margin', 0):.1f})")
-    everyone = [c for k in ("buy", "sell") for c in cmap.get(k, {}).get("ranked_candidates", [])]
-    watch = sorted((c for c in everyone if c["qualification"] == "WATCH" and c["lifecycle"]["status"] == "ACCEPTED"),
-                   key=lambda c: -c["selection_score"])
-    if watch:
-        lines.append("👁 مناطق مراقبة (ليست أوامر):")
-        for c in watch[:6]:
-            z = c["entry_zone"]
-            lines.append(f"- {_dir_word(c['side'])} {_band(z['low'], z['high'])}: {'؛ '.join(c['qualification_reasons'][:2])}")
     excluded = result.get("excluded_zones", {})
     by_reason = excluded.get("by_reason", {})
     if by_reason:
-        lines.append("🚫 مستبعدة: " + " | ".join(f"{k} ({v})" for k, v in sorted(by_reason.items(), key=lambda kv: -kv[1])))
-
-    lines += _reversal_section(result)
+        lines.append("🚫 إحصاء المستبعد: " + " | ".join(f"{k} ({v})" for k, v in sorted(by_reason.items(), key=lambda kv: -kv[1])[:5]))
 
     lines += ["", "══ 2) أقوى الدعوم والمقاومات ══"]
     levels = result.get("support_resistance", [])
